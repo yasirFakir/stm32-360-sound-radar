@@ -49,6 +49,14 @@ static uint8_t  g_paused        = 1;  /* Start PAUSED until 'A' is pressed */
 static char     g_last_key      = 0;
 static char     g_oled_key      = '-';
 
+/* Low-overhead SysTick ('A') pause monitor (active only in RUNNING state) */
+static volatile uint8_t g_pause_monitor_en = 0;
+static volatile uint8_t g_capturing_wave   = 0;
+static volatile uint8_t g_pause_requested  = 0;
+static uint8_t          g_a_div            = 0;
+static uint8_t          g_a_cnt            = 0;
+static uint8_t          g_a_armed          = 0;
+
 /* Pre-trigger circular ring & unwrapped waveform snapshot */
 static int16_t  g_ring[3][WAVE_LEN];
 static int16_t  g_wave[3][WAVE_LEN];
@@ -175,9 +183,76 @@ static char getPressedKey_edge(void)
   return k;
 }
 
+/* Called every 1 ms from SysTick_Handler. Only scans column 'A' (PA11->PB7)
+ * once per 10 ms while RUNNING and outside the 2.1 ms triggered ADC burst. */
+void keypad_systick_1ms(void)
+{
+  if (!g_pause_monitor_en || g_capturing_wave || g_pause_requested)
+  {
+    return;
+  }
+
+  if (++g_a_div < 10U)
+  {
+    return;
+  }
+  g_a_div = 0;
+
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_SET);
+  for (volatile uint16_t d = 0; d < 200; d++) { __asm__("nop"); } /* ~6-8 us settle */
+  GPIO_PinState state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_RESET);
+
+  if (!g_a_armed)
+  {
+    /* Wait for start press of 'A' to be released before arming pause */
+    if (state == GPIO_PIN_RESET)
+    {
+      if (++g_a_cnt >= 2U)
+      {
+        g_a_armed = 1U;
+        g_a_cnt = 0;
+      }
+    }
+    else
+    {
+      g_a_cnt = 0;
+    }
+    return;
+  }
+
+  if (state == GPIO_PIN_SET)
+  {
+    if (++g_a_cnt >= 2U) /* Debounced >= 20 ms */
+    {
+      g_pause_requested = 1U;
+      g_a_cnt = 0;
+    }
+  }
+  else
+  {
+    g_a_cnt = 0;
+  }
+}
+
+static uint8_t delay_ms_check_pause(uint32_t ms)
+{
+  uint32_t start = HAL_GetTick();
+  while ((HAL_GetTick() - start) < ms)
+  {
+    if (g_pause_requested)
+    {
+      return 1U;
+    }
+    HAL_Delay(5);
+  }
+  return g_pause_requested ? 1U : 0U;
+}
+
 /* Rotate 28BYJ-48 to target angle (0..359) using shortest path.
+ * Tracks g_current_steps per step so an interrupted move still knows its angle.
  * Returns signed degree change (e.g. +90 for CW, -45 for CCW). */
-static int32_t stepper_goto_angle(int32_t target_deg)
+static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
 {
   while (target_deg < 0)    target_deg += 360;
   while (target_deg >= 360) target_deg -= 360;
@@ -191,17 +266,25 @@ static int32_t stepper_goto_angle(int32_t target_deg)
   /* Physical CW/CCW direction: +diff moves CW (toward Mic 3 at 120 deg) */
   int8_t dir = (diff >= 0) ? 1 : -1;
   int32_t count = (diff >= 0) ? diff : -diff;
+  int32_t moved = 0;
 
   for (int32_t i = 0; i < count; i++)
   {
+    if (abort_on_pause && g_pause_requested)
+    {
+      break;
+    }
     g_step_idx = (uint8_t)((g_step_idx + dir + 4) & 3U);
     stepper_apply(g_step_idx);
+    g_current_steps += dir;
+    if (g_current_steps >= STEPS_PER_REV) g_current_steps -= STEPS_PER_REV;
+    if (g_current_steps < 0)              g_current_steps += STEPS_PER_REV;
+    moved++;
     HAL_Delay(STEP_DELAY_MS);
   }
-  g_current_steps = target_steps;
   stepper_release();
 
-  return (diff * 360) / STEPS_PER_REV;
+  return (dir * moved * 360) / STEPS_PER_REV;
 }
 
 static void oled_show_boot(const char *msg)
@@ -390,6 +473,11 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
 
     if (!triggered)
     {
+      if (g_pause_requested)
+      {
+        g_capturing_wave = 0;
+        return 0;
+      }
       if (warmup < PRE_TRIG_LEN)
       {
         warmup++;
@@ -397,6 +485,7 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
       else if (a0 >= SOUND_THRESH || a1 >= SOUND_THRESH || a2 >= SOUND_THRESH)
       {
         triggered = 1;
+        g_capturing_wave = 1;
         post_count = 0;
         g_last_got[0] = (a0 >= SOUND_THRESH) ? 1 : 0;
         g_last_got[1] = (a1 >= SOUND_THRESH) ? 1 : 0;
@@ -419,6 +508,12 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
         break;
       }
     }
+  }
+
+  g_capturing_wave = 0;
+  if (g_pause_requested)
+  {
+    return 0;
   }
 
   /* Save peak amplitudes for live OLED display */
@@ -449,6 +544,7 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
   int32_t p12 = 0, p13 = 0;
   int32_t dt12 = xcorr_lag_us(g_wave[0], g_wave[1], &p12);
   int32_t dt13 = xcorr_lag_us(g_wave[0], g_wave[2], &p13);
+  if (g_pause_requested) return 0;
 
   /* Compensate for sequential single-ADC read skew (ch0 -> ch1 -> ch2) */
   dt12 += g_ch_skew_us;
@@ -478,6 +574,32 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
   *out_dt12 = dt12;
   *out_dt13 = dt13;
   return 1;
+}
+
+static void enter_paused_state(void)
+{
+  g_pause_monitor_en = 0;
+  g_capturing_wave = 0;
+  g_pause_requested = 0;
+  g_paused = 1;
+  g_oled_key = 'A';
+  g_last_key = 'A'; /* Wait for release before accepting next key in PAUSED state */
+
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); /* LED off */
+  uart_print("KEY,A\r\nKEY,PAUSED\r\n");
+
+  if (g_current_steps != 0)
+  {
+    oled_show_boot("PAUSING -> MIC 1");
+    stepper_goto_angle(0, 0); /* Rotate cleanly back to Mic 1 (0 deg) */
+  }
+  else
+  {
+    stepper_release();
+  }
+
+  uart_print("MTR_POS,0\r\n");
+  oled_show_ready();
 }
 
 int main(void)
@@ -524,6 +646,12 @@ int main(void)
   {
     int32_t dt12 = 0, dt13 = 0;
 
+    if (g_pause_requested)
+    {
+      enter_paused_state();
+      continue;
+    }
+
     if (!g_mic_ok[0] || !g_mic_ok[1] || !g_mic_ok[2])
     {
       oled_show_ready();
@@ -532,40 +660,53 @@ int main(void)
       continue;
     }
 
-    char key = getPressedKey_edge();
-    if (key != 0)
-    {
-      g_oled_key = key;
-      snprintf(uart_buf, sizeof(uart_buf), "KEY,%c\r\n", key);
-      uart_print(uart_buf);
-
-      if (key == 'A')
-      {
-        g_paused = (uint8_t)!g_paused;
-        uart_print(g_paused ? "KEY,PAUSED\r\n" : "KEY,RESUMED\r\n");
-        oled_show_ready();
-      }
-      else if (g_paused)
-      {
-        /* While paused, ONLY keys 1, 2, 3 move the motor (assuming boot = Mic 1) */
-        if      (key == '1') { stepper_goto_angle(0);   oled_show_ready(); }
-        else if (key == '2') { stepper_goto_angle(240); oled_show_ready(); }
-        else if (key == '3') { stepper_goto_angle(120); oled_show_ready(); }
-        else                 { oled_show_ready(); }
-
-        snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
-        uart_print(uart_buf);
-      }
-    }
-
     if (g_paused)
     {
-      HAL_Delay(40);
+      char key = getPressedKey_edge();
+      if (key != 0)
+      {
+        g_oled_key = key;
+        snprintf(uart_buf, sizeof(uart_buf), "KEY,%c\r\n", key);
+        uart_print(uart_buf);
+
+        if (key == 'A')
+        {
+          g_a_div = 0;
+          g_a_cnt = 0;
+          g_a_armed = 0;
+          g_pause_requested = 0;
+          g_capturing_wave = 0;
+          g_paused = 0;
+          g_pause_monitor_en = 1;
+          uart_print("KEY,RESUMED\r\n");
+          oled_show_ready();
+          continue;
+        }
+        else
+        {
+          /* While paused, ONLY keys 1, 2, 3 move the motor (assuming boot = Mic 1) */
+          if      (key == '1') { stepper_goto_angle(0, 0);   oled_show_ready(); }
+          else if (key == '2') { stepper_goto_angle(240, 0); oled_show_ready(); }
+          else if (key == '3') { stepper_goto_angle(120, 0); oled_show_ready(); }
+          else                 { oled_show_ready(); }
+
+          snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
+          uart_print(uart_buf);
+        }
+      }
+
+      HAL_Delay(20);
       continue;
     }
 
     if (capture_sound_wave(&dt12, &dt13))
     {
+      if (g_pause_requested)
+      {
+        enter_paused_state();
+        continue;
+      }
+
       g_event_count++;
 
       /* Exact equilateral triangle TDOA vector (0 deg = Mic 1, 120 = Mic 3, 240 = Mic 2):
@@ -593,15 +734,35 @@ int main(void)
       uart_print(uart_buf);
       (void)angle_c;
 
-      /* Rotate 28BYJ-48 stepper (full 360 deg shortest path) */
+      /* Rotate 28BYJ-48 stepper (full 360 deg shortest path, interruptible by 'A') */
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-      int32_t chg_deg = stepper_goto_angle(angle_asm);
+      int32_t chg_deg = stepper_goto_angle(angle_asm, 1);
+      if (g_pause_requested)
+      {
+        enter_paused_state();
+        continue;
+      }
+
       oled_show_event(angle_asm, chg_deg, dt12, dt13, asm_cycles, c_cycles);
-      HAL_Delay(HOLD_MS);
+      if (delay_ms_check_pause(HOLD_MS))
+      {
+        enter_paused_state();
+        continue;
+      }
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
 
       /* Echo / motor noise lockout */
-      HAL_Delay(LOCKOUT_MS);
+      if (delay_ms_check_pause(LOCKOUT_MS))
+      {
+        enter_paused_state();
+        continue;
+      }
+    }
+
+    if (g_pause_requested)
+    {
+      enter_paused_state();
+      continue;
     }
 
     oled_show_ready();

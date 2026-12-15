@@ -187,7 +187,7 @@ void SysTick_Handler(void)
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
-
+  keypad_systick_1ms();
   /* USER CODE END SysTick_IRQn 1 */
 }
 
