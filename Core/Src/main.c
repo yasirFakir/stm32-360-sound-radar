@@ -26,6 +26,7 @@ UART_HandleTypeDef huart1;
 #define STEP_DELAY_MS      3     /* Smooth, full-torque stepper speed            */
 #define HOLD_MS            900   /* Hold OLED result before listening again      */
 #define LOCKOUT_MS         350   /* Ignore echoes/motor noise after moving       */
+#define OLED_IDLE_MS       1000U /* Idle OLED noise refresh interval (reduces I2C blind time) */
 /* -------------------------------------------- */
 
 /* 4-step full-drive sequence for 28BYJ-48 + ULN2003 (IN1..IN4 = PA4..PA7) */
@@ -491,7 +492,7 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
         g_last_got[1] = (a1 >= SOUND_THRESH) ? 1 : 0;
         g_last_got[2] = (a2 >= SOUND_THRESH) ? 1 : 0;
       }
-      else if ((HAL_GetTick() - poll_start) >= 250U)
+      else if ((HAL_GetTick() - poll_start) >= OLED_IDLE_MS)
       {
         /* Quiet window elapsed: update live noise readout on OLED */
         g_last_peak[0] = peak[0];
