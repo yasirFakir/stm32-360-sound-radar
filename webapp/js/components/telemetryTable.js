@@ -6,9 +6,9 @@ function escapeHtml(s) {
 }
 
 export function initTelemetryConsole({ onClear, onCopy, onSendTx }) {
-  document.querySelectorAll(".m3-tab-btn").forEach((btn) => {
+  document.querySelectorAll(".sub-tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".m3-tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".sub-tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(btn.dataset.tab)?.classList.add("active");
@@ -36,7 +36,7 @@ export function resetConsoleDiffKeys() {
 export function renderTelemetryConsole(d) {
   const hist = d.history || [];
   const lastH = hist.length ? hist[hist.length - 1] : null;
-  const hKey = `${hist.length}|${lastH ? `${lastH.ts}:${lastH.kind}:${lastH.angle ?? ""}:${lastH.chg ?? ""}` : ""}`;
+  const hKey = `${hist.length}|${lastH ? `${lastH.ts}:${lastH.kind}:${lastH.angle ?? ""}:${lastH.chg ?? ""}:${lastH.aiLabel ?? lastH.aiCls ?? ""}` : ""}`;
   if (hKey !== lastHistKey) {
     lastHistKey = hKey;
     const tbody = document.getElementById("eventsTbody");
@@ -50,6 +50,10 @@ export function renderTelemetryConsole(d) {
           else if (h.kind === "DROP") cls = "error";
           else if (h.kind === "KEY") cls = "primary";
           const chg = h.chg !== undefined && h.kind === "HIT" ? `${h.chg >= 0 ? "+" : ""}${h.chg}°` : "--";
+          const label = h.aiLabel || h.aiPattern || h.aiCls;
+          const detail = h.kind === "HIT" && label
+            ? `${label}${h.prox ? ` [${h.prox}]` : ""}${h.zone ? ` · ${h.zone}` : ""}${h.aiFreqHz ? ` · ~${h.aiFreqHz} Hz` : ""}${h.aiBurst > 1 ? ` (${h.aiBurst}×)` : ""}${h.aiTailPct ? ` · tail ${h.aiTailPct}%` : ""}`
+            : (h.detail || "");
           return `<tr>
             <td>${escapeHtml(h.ts || "")}</td>
             <td><span class="m3-chip ${cls}">${escapeHtml(h.kind)}</span></td>
@@ -59,7 +63,7 @@ export function renderTelemetryConsole(d) {
             <td>${h.dt13 !== undefined ? h.dt13 : "--"}</td>
             <td>${h.asmCyc !== undefined ? h.asmCyc : "--"}</td>
             <td>${h.cCyc !== undefined ? h.cCyc : "--"}</td>
-            <td>${escapeHtml(h.detail || "")}</td>
+            <td>${escapeHtml(detail)}</td>
           </tr>`;
         }).join("");
       }
@@ -78,7 +82,7 @@ export function renderTelemetryConsole(d) {
         let cls = "";
         if (entry.line.startsWith("DROP")) cls = "drop";
         else if (entry.line.startsWith("STAT")) cls = "stat";
-        else if (entry.line.startsWith("KEY") || entry.line.startsWith("[") || entry.line.startsWith("WAVE_")) cls = "key";
+        else if (entry.line.startsWith("KEY") || entry.line.startsWith("[") || entry.line.startsWith("WAVE_") || entry.line.startsWith("AI,")) cls = "key";
         else if (/^-?\d+,/.test(entry.line)) cls = "hit";
         return `<div class="t-line ${cls}">[${escapeHtml(entry.ts)}] ${escapeHtml(entry.line)}</div>`;
       }).join("");

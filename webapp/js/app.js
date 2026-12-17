@@ -1,6 +1,7 @@
 import { apiCall, connectStream, showToast } from "./api.js";
 import { RadarCanvas } from "./components/radarCanvas.js";
 import { renderMicTelemetry } from "./components/micTelemetry.js";
+import { renderWaveVisualizer } from "./components/waveVisualizer.js";
 import { initTurretControl, renderTurretControl } from "./components/turretControl.js";
 import {
   initTelemetryConsole,
@@ -67,6 +68,18 @@ async function sendCmd(cmd) {
 function applySnapshot(d) {
   appState.data = d;
   radar.setTarget(d.targetDeg ?? d.motorDeg ?? 0, d.mode);
+  radar.setMotion(d.motion);
+
+  const motBadge = $("motionBadge");
+  if (motBadge) {
+    if (d.motion?.active) {
+      motBadge.textContent = `MOVING ${d.motion.dir} (${d.motion.spanDeg}°)`;
+      motBadge.className = "m3-chip primary";
+    } else {
+      motBadge.textContent = "STATIONARY";
+      motBadge.className = "m3-chip";
+    }
+  }
 
   const dot = $("liveDot");
   if (dot) {
@@ -110,12 +123,43 @@ function applySnapshot(d) {
   $("kpiSpeedup").textContent = asmC && cC ? `C: ${cC} cyc (${(cC / asmC).toFixed(1)}× faster)` : "ASM vs C benchmark";
   $("kpiSkew").textContent = `${d.skewUs ?? 2} µs`;
 
+  const aiBadge = $("aiClassBadge");
+  if (aiBadge) {
+    const ai = d.lastAi || {};
+    const label = ai.label && ai.label !== "-" ? ai.label : (ai.pattern && ai.pattern !== "-" ? ai.pattern : ai.cls);
+    if (label && label !== "-") {
+      const fTxt = ai.freqHz ? ` · ~${ai.freqHz} Hz` : "";
+      const pTxt = ai.prox ? ` · ${ai.prox}` : "";
+      aiBadge.textContent = `${label} (${ai.score || ai.prob}%) · ${ai.zone || ""}${pTxt}${fTxt}`.trim();
+      aiBadge.className = "m3-chip " + (
+        ai.severity === "CRITICAL" || ai.pattern === "RAPID_IMPACT" ? "error"
+        : ai.severity === "WARNING" || ai.cls === "IMPULSE" ? "warning"
+        : ai.cls === "SUSTAINED" ? "primary"
+        : ""
+      );
+    } else {
+      aiBadge.textContent = "AI: READY";
+      aiBadge.className = "m3-chip";
+    }
+  }
+
   renderMicTelemetry(d);
   renderTurretControl(d);
   renderTelemetryConsole(d);
+  if (d.lastWave) renderWaveVisualizer(d.lastWave);
 }
 
 $("refreshPortsBtn")?.addEventListener("click", refreshPorts);
+$("saveZonesBtn")?.addEventListener("click", async () => {
+  const zones = [
+    { name: $("zone0")?.value.trim() || "Front Door", start: 315, end: 44 },
+    { name: $("zone1")?.value.trim() || "East Window", start: 45, end: 134 },
+    { name: $("zone2")?.value.trim() || "South Hallway", start: 135, end: 224 },
+    { name: $("zone3")?.value.trim() || "West Window", start: 225, end: 314 },
+  ];
+  const r = await apiCall("/api/zones", "POST", { zones });
+  if (r.ok) showToast("Saved Home Security Zones");
+});
 $("connectBtn")?.addEventListener("click", async () => {
   const port = $("portSelect")?.value;
   if (!port) return showToast("Select a serial port first", "error");
@@ -134,8 +178,14 @@ $("demoBtn")?.addEventListener("click", async () => {
   const res = await apiCall("/api/demo", "POST", { enable });
   if (res.ok) applySnapshot(res.state);
 });
-$("dismissAlertBtn")?.addEventListener("click", () => {
-  $("alertBanner")?.classList.remove("visible");
+
+document.querySelectorAll(".view-tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".view-tab-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".view-panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(btn.dataset.view)?.classList.add("active");
+  });
 });
 
 initTurretControl(sendCmd);
@@ -161,11 +211,8 @@ initTelemetryConsole({
 refreshPorts();
 connectStream({
   onState: applySnapshot,
-  onHit: (rec) => radar.addBlip(rec.angle),
-  onAlert: (al) => {
-    $("alertText").textContent = al.message;
-    $("alertBanner")?.classList.add("visible");
-    showToast(al.message, "error");
-  },
+  onHit: (rec) => radar.addBlip(rec.angle, appState.data?.lastAi?.prox || "MID"),
+  onWave: (w) => renderWaveVisualizer(w),
+  onAlert: () => {},
   onDrop: (d) => showToast(`DROP: ${d.detail}`),
 });

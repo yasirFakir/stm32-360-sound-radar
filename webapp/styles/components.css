@@ -261,13 +261,60 @@ html, body {
 }
 .m3-alert-banner.visible { display: flex; }
 
-/* Main Workspace */
+/* Top Action Toolbar & View Switcher */
+.action-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: var(--md-sys-shape-corner-extra-large);
+  background: var(--md-sys-color-surface-container-low);
+  box-shadow: var(--md-sys-elevation-1);
+}
+.toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.toolbar-row + .toolbar-row {
+  padding-top: 10px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.ctrl-cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ctrl-label {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--md-sys-color-on-surface-variant);
+  margin-right: 4px;
+}
+.view-panel { display: none; }
+.view-panel.active { display: flex; flex-direction: column; gap: 16px; }
+
+/* Main 3-Column Radar Cockpit: KPIs Left | Radar Center | Mic Sense Right */
 .workspace-grid {
   display: grid;
-  grid-template-columns: 1.12fr 0.88fr;
+  grid-template-columns: 270px minmax(360px, 1.35fr) 340px;
   gap: 18px;
+  align-items: start;
 }
-@media (max-width: 1024px) { .workspace-grid { grid-template-columns: 1fr; } }
+.kpi-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+@media (max-width: 1120px) {
+  .workspace-grid { grid-template-columns: 1fr; }
+  .kpi-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 /* M3 Expressive Card */
 .m3-card {
@@ -319,7 +366,7 @@ html, body {
   max-width: 450px;
   aspect-ratio: 1 / 1;
   border-radius: var(--md-sys-shape-corner-large);
-  background: var(--md-sys-color-surface-container-low);
+  background: transparent;
   display: block;
 }
 .radar-legend {
@@ -371,7 +418,9 @@ html, body {
   background: var(--md-sys-color-secondary);
   transition: width 0.06s linear, background 0.1s ease;
 }
-.mic-fill.hot { background: var(--md-sys-color-tertiary); }
+.mic-fill.warm { background: #B8862D; }
+.mic-fill.hot { background: var(--md-sys-color-error); }
+.mic-tile.hot { outline: 1.5px solid var(--md-sys-color-error); }
 .mic-thresh {
   position: absolute;
   top: 0; bottom: 0;

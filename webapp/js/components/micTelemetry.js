@@ -16,7 +16,9 @@ export function renderMicTelemetry(d) {
 
     if (fillEl) {
       fillEl.style.width = `${pct.toFixed(1)}%`;
+      fillEl.classList.toggle("warm", val >= thresh * 0.75 && val < thresh);
       fillEl.classList.toggle("hot", val >= thresh);
+      fillEl.closest(".mic-tile")?.classList.toggle("hot", val >= thresh);
     }
     if (threshEl) threshEl.style.left = `${threshPct.toFixed(1)}%`;
     if (valEl) valEl.textContent = `${val} (DC ${base})`;

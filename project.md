@@ -3,13 +3,13 @@
 **Course:** CSE 331 — Microprocessor Interfacing & Embedded Systems (Group 4, North South University)  
 **Repository:** `yasirFakir/stm32-360-sound-radar`  
 **Target MCU:** STM32F103C6 Blue Pill (`0x412`, ARM Cortex-M3 @ 72 MHz, 32 KB Flash / 10 KB SRAM)  
-**Latest Update:** December 17, 2026
+**Latest Update:** December 18, 2026
 
 ---
 
 ## 1. System Overview & Current Architecture
 
-The **STM32 360° Sound Radar** localizes acoustic events (`0°–359°`) around a **25 cm equilateral triangle** of three **MAX4466** electret microphones (`120°` apart), benchmarks an **ARM Thumb-2 Assembly `atan2` lookup table** against integer C `atan2`, aims a **28BYJ-48 stepper motor** via a **ULN2003** driver, and streams live `10 Hz` telemetry & controls to a **Gonia-themed Live Web App** (`webapp/server.py` + `webapp/index.html`) over `USART1` (`115200` baud).
+The **STM32 360° Sound Radar** localizes acoustic events (`0°–359°`) around a **25 cm equilateral triangle** of three **MAX4466** electret microphones (`120°` apart), benchmarks an **ARM Thumb-2 Assembly `atan2` lookup table** against integer C `atan2`, runs an **on-chip `int8` TinyML + Sequential Pattern Classifier**, aims a **28BYJ-48 stepper motor** via a **ULN2003** driver, and streams live `10 Hz` telemetry & controls to a **Node.js + Material 3 Expressive Live Web App** (`webapp/server.mjs` + `webapp/index.html`) over `USART1` (`115200` baud).
 
 ### Current Hardware Pinout (Dec 17 Rebuild — Keypad Removed, Default I²C)
 
@@ -72,6 +72,29 @@ The **STM32 360° Sound Radar** localizes acoustic events (`0°–359°`) around
    - Fixed the Web App lag by streaming `STAT` at **`10 Hz` (`STAT_IDLE_MS = 100U`)**, auto-probing OLED (`g_oled_ok`) to skip missing-I²C stalls, and adding `'M'` motor bypass (`g_motor_en = 0` for Stage 2 testing), tightening `.mic-bar-fill` CSS to `0.06s linear`.
    - Replaced independent lag argmaxes with **Early-Wavefront (`1.15 ms`) + Joint 3-Pair Triangle Search (`g_c12`, `g_c13`, `g_c23`) + Normalized Cross-Correlation (`NCC`)** to eliminate `180°` opposite flips and single-pair cycle slips (`text=19996, data=148, bss=6260` -> `20,144 B` Flash / `6,408 B` RAM).
 
+### Phase 7: Per-Lag NCC, Adaptive Ambient Baseline, Non-Blocking Lockout & M3 Expressive Web App (Dec 17–18, 2026)
+1. **Waveform Capture (`'W'` Toggle) & Offline TDOA Replay:**
+   - Added `'W'` UART command (`g_wave_dump`) + `uart_dump_wave()` streaming `WAVE_BEGIN` / `240` `W,<s0>,<s1>,<s2>` samples / `WAVE_END` on `HIT`s and `DROP`s.
+   - Replaced unnormalized `xcorr_at_lag()` (`96` samples) with sliding-window per-lag Normalized Cross-Correlation `compute_pair_ncc()` (`NCC_WIN = 80` samples = `960 µs`), eliminating reflection energy bias and `180°` flips (`~90%+` live accuracy).
+2. **Adaptive Ambient Noise Thresholding & Non-Blocking Lockout:**
+   - Added per-mic idle noise floor learning (`g_noise_floor[3]`, `g_dyn_thresh[3] = clamp(floor*2 + 80, 150, 900)`), `120 ms` idle seeding inside `calibrate_mics()`, and `1.5 s` learning freeze on valid `HIT`s only.
+   - Replaced blocking post-hit lockout with non-blocking `g_lockout_until_tick` so `10 Hz` `STAT` mic telemetry stays continuously real-time.
+3. **Node.js + Material 3 Expressive Dashboard (`webapp/`):**
+   - Replaced Python `server.py` + legacy HTML with zero-dependency Node.js (`webapp/server.mjs`, `npm run dev` with `node --watch` + recursive browser auto-reload) and modular M3 Expressive frontend (`tokens.css`, `components.css`, `radarCanvas.js`, `micTelemetry.js`, `turretControl.js`, `telemetryTable.js`) in a muted slate-blue & neutral stone palette.
+
+### Phase 8: On-Chip `int8` TinyML Classifier, Tail Persistence & Sequential Episode Chaining (Dec 18, 2026)
+1. **Noise-Augmented Dataset & Pure-Integer `int8` Trainer (`tools/train_tinyml.py`):**
+   - Built a zero-dependency trainer from `95` real STM32 waveforms augmented with simulated **Quiet Fan**, **Classroom Chatter**, and **Street/Horn** ambient noise (`+20/+12/+6 dB` SNR) + Mic 1 `5×` quantization jitter (`1,380` balanced samples across `CLUTTER`, `IMPULSE`, `SUSTAINED`).
+   - Trained an `8 → 16 → 3` `int8` MLP (**92.0%** float / **91.3%** bit-exact `int8` validation accuracy; `176 B` weights in `Core/Inc/tinyml_model.h`).
+2. **On-Chip Inference, `100 ms` Tail Persistence & Sequential Episode State Machine (`Core/Src/main.c`):**
+   - `tinyml_classify()` extracts 8 integer features from the cleanest `1.0×` mic (`crest`, `early_ratio`, `zcr`, `slope_ratio`) + Mic-1 share + `(n12, n13, n23)`.
+   - `measure_tail_persistence()` samples 5 × `20 ms` (`100 ms`) energy slices on the cleanest `1.0×` mic without extra raw RAM while keeping `STAT` live, allowing a shorter `250 ms` total radar-only turnaround (`100 ms` tail + `150 ms` guard).
+   - `tinyml_update_episode()` joins consecutive triggers (`±35°`, `<= 2.5 s`) into macro patterns (`SINGLE_IMPULSE`, `RAPID_IMPACT`, `CONTINUOUS`, `ECHO_TAIL`, `NOISE`) and emits `AI,<angle>,<cls_id>,<cls_name>,<prob>,<burst>,<pattern>,<tail_pct>`.
+   - Final STM32F103C6 footprint: **`22,396 B` Flash** (~`10.3 KB` free / `32 KB`) and **`6,488 B` SRAM** (~`3.7 KB` free / `10 KB`).
+3. **Home Security Zones, Acoustic Signature Matcher, Proximity, Motion & Waveform/FFT (`webapp/`):**
+   - STM32 exports on-chip `crest`, `zcr` (frequency proxy), `slope`, and `prox` (`NEAR / MID / FAR` + score from excess loudness & `n23` coherence) in `AI,...` (`22,592 B` Flash / `6,504 B` RAM).
+   - Host web app converts `zcr` to estimated dominant frequency (`Hz`) and matches against `webapp/soundSignatures.json`, plots blips at `NEAR/MID/FAR` radar radii, tracks monotonic CW/CCW moving sound trails (`_updateMotionTrack`), and renders live 3-channel waveforms + `0–16 kHz` DFT spectrum in the **Waveform & FFT** tab (`waveVisualizer.js`).
+
 ---
 
 ## 3. Firmware Artifacts & Build Commands
@@ -81,7 +104,8 @@ The **STM32 360° Sound Radar** localizes acoustic events (`0°–359°`) around
 | `firmware/stm32-360-sound-radar.hex` | Full `10 Hz` real-time 360° radar firmware (Joint 3-pair `NCC` TDOA, `5×` Mic 1 SW gain, `'A'`/`'1'`/`'2'`/`'3'`/`'G'`/`'M'` UART control) |
 | `firmware/mic-test.hex` | Stage 1 live mic diagnostic & trimpot/SW-gain tuner (`-DMIC_TEST`) |
 | `firmware/motor-test.hex` | Standalone stepper CW/CCW test (`-DMOTOR_TEST`) |
-| `webapp/server.py` & `webapp/index.html` | Live Gonia Web App (`http://127.0.0.1:8080`) |
+| `webapp/server.mjs` & `webapp/index.html` | Node.js serial bridge & modular Material 3 Expressive Live Web App (`http://127.0.0.1:8080`) |
+| `tools/train_tinyml.py` & `Core/Inc/tinyml_model.h` | Noise-augmented `int8` TinyML trainer & exported `8→16→3` weights (`176 B`) |
 | `docs/wiring-100uf-0.1uf-layout.png` | Latest wiring schematic (`2 × 100 µF` + `3 × 0.1 µF`, `PB6/PB7` I²C, no keypad) |
 
 ### Quick Commands
@@ -92,8 +116,8 @@ make -j$(nproc) && cp -f build/stm32-360-sound-radar.hex firmware/stm32-360-soun
 # Flash full radar firmware
 st-flash --reset --format ihex write firmware/stm32-360-sound-radar.hex
 
-# Run Live Web App
-python3 webapp/server.py
+# Run Live Web App (auto-reloads on edit)
+npm run dev
 ```
 
 ---
@@ -101,4 +125,5 @@ python3 webapp/server.py
 ## 4. Next Milestones
 1. **Stage 2 Validation:** Test `0° / 120° / 240° / 180°` clap accuracy on the `10 Hz` Web App radar (and run `'G'` with a center tone if needed).
 2. **Stage 3 Motor Re-Integration:** Connect `ULN2003` + `28BYJ-48` + external `5V` + `100 µF` #2 and send **`M`** (`MOTOR,ON`).
-3. **Phase 5 (TinyML Noise Encoder):** Capture labeled room-noise vs. clap/echo bursts over the Web App and deploy an `int8` quantized anomaly filter inside the remaining `~12.6 KB` Flash.
+3. **Phase 5 (Completed):** On-chip `8→16→3` `int8` TinyML classifier + `100 ms` tail persistence + sequential episode chaining + Home Security Zones (`22,396 B` Flash / `6,488 B` SRAM).
+4. **Fine-Tuning (Optional):** Record `W`-on voice/clink/noise clips and re-run `python3 tools/train_tinyml.py` to specialize `Core/Inc/tinyml_model.h` further.

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "ssd1306.h"
 #include "fonts.h"
+#include "tinyml_model.h"
 
 /* External ARM Thumb-2 Assembly routine (Core/Src/atan2_asm.s) */
 extern int32_t atan2_deg_asm(int32_t y, int32_t x);
@@ -47,6 +48,16 @@ static uint32_t g_event_count   = 0;
 static uint32_t g_drop_count    = 0;
 static int32_t  g_last_peak[3]  = {0, 0, 0};
 static uint8_t  g_last_got[3]   = {0, 0, 0};
+static int32_t  g_last_n12 = 0, g_last_n13 = 0, g_last_n23 = 0;
+static uint8_t  g_ai_prev_cls = 255U, g_ai_burst = 0U, g_ai_ref_ch = 1U;
+static int32_t  g_ai_crest = 0, g_ai_zcr = 0, g_ai_slope = 0, g_ai_mean_abs = 0;
+static int32_t  g_ai_prev_ang = -1;
+static uint32_t g_ai_prev_tick = 0U;
+static int32_t  g_ep_angle = -1;
+static uint32_t g_ep_start_tick = 0U, g_ep_last_tick = 0U;
+static uint8_t  g_ep_imp_cnt = 0U, g_ep_sus_cnt = 0U, g_ep_clt_cnt = 0U;
+static int32_t  g_hit_prev_ang = -1, g_flip_cand_ang = -1;
+static uint32_t g_hit_prev_tick = 0U, g_flip_cand_tick = 0U;
 static int32_t  g_ch_skew_us    = 2;  /* Measured delay between ch0->ch1 (us) */
 static int32_t  g_gain_q8[3]    = {1280, 256, 256}; /* Q8 per-mic gain (256=1.0x, M1=5.0x) */
 static int32_t  g_noise_floor[3] = {45, 45, 45};    /* Learned ambient noise EMA per mic */
@@ -854,9 +865,206 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
     uart_dump_wave(1U, dt12, dt13, n12, n13, n23);
   }
   g_last_got[0] = 1; g_last_got[1] = 1; g_last_got[2] = 1;
+  g_last_n12 = n12; g_last_n13 = n13; g_last_n23 = n23;
   *out_dt12 = dt12;
   *out_dt13 = dt13;
   return 1;
+}
+
+static void tinyml_classify(int32_t n12, int32_t n13, int32_t n23,
+                            uint8_t *out_cls, uint8_t *out_prob)
+{
+  int32_t pk0 = 0, pk1 = 0, pk2 = 0;
+  for (int32_t i = 0; i < WAVE_LEN; i++)
+  {
+    int32_t a0 = g_ring[0][i]; if (a0 < 0) a0 = -a0;
+    int32_t a1 = g_ring[1][i]; if (a1 < 0) a1 = -a1;
+    int32_t a2 = g_ring[2][i]; if (a2 < 0) a2 = -a2;
+    if (a0 > pk0) pk0 = a0;
+    if (a1 > pk1) pk1 = a1;
+    if (a2 > pk2) pk2 = a2;
+  }
+
+  uint8_t ref_ch = (pk1 >= pk2) ? 1U : 2U;
+  g_ai_ref_ch = ref_ch;
+  int32_t pk_ref = (ref_ch == 1U) ? pk1 : pk2;
+  int32_t sum_abs = 0, early_abs = 0, zcr = 0, diff_sum = 0;
+  int32_t prev = g_ring[ref_ch][0];
+
+  for (int32_t i = 0; i < WAVE_LEN; i++)
+  {
+    int32_t v = g_ring[ref_ch][i];
+    int32_t av = (v < 0) ? -v : v;
+    sum_abs += av;
+    if (i < (WAVE_LEN / 2)) early_abs += av;
+    if (i > 0)
+    {
+      if ((v >= 0) != (prev >= 0)) zcr++;
+      int32_t dv = v - prev;
+      diff_sum += (dv < 0) ? -dv : dv;
+      prev = v;
+    }
+  }
+
+  int32_t mean_abs = sum_abs / WAVE_LEN;
+  if (mean_abs < 1) mean_abs = 1;
+  int32_t mean_diff = diff_sum / (WAVE_LEN - 1);
+  int32_t denom_sum = (sum_abs < 1) ? 1 : sum_abs;
+  int32_t denom_pk = pk0 + pk1 + pk2;
+  if (denom_pk < 1) denom_pk = 1;
+
+  int32_t feat[TINYML_IN_DIM];
+  feat[0] = (pk_ref * 100) / mean_abs;
+  feat[1] = (early_abs * 1000) / denom_sum;
+  feat[2] = (zcr * 1000) / (WAVE_LEN - 1);
+  feat[3] = (mean_diff * 100) / mean_abs;
+  feat[4] = (pk0 * 1000) / denom_pk;
+  feat[5] = n12 * 10;
+  feat[6] = n13 * 10;
+  feat[7] = n23 * 10;
+  for (int32_t i = 0; i < TINYML_IN_DIM; i++)
+  {
+    if (feat[i] < 0) feat[i] = 0;
+    if (feat[i] > 1000) feat[i] = 1000;
+  }
+  g_ai_crest = feat[0];
+  g_ai_zcr   = feat[2];
+  g_ai_slope = feat[3];
+  g_ai_mean_abs = mean_abs;
+
+  int8_t xq[TINYML_IN_DIM];
+  for (int32_t i = 0; i < TINYML_IN_DIM; i++)
+  {
+    int32_t z = ((feat[i] - (int32_t)TINYML_MEAN[i]) * (int32_t)TINYML_INV_STD_Q8[i]) >> 6;
+    if (z < -127) z = -127;
+    if (z >  127) z =  127;
+    xq[i] = (int8_t)z;
+  }
+
+  int8_t hq[TINYML_HID_DIM];
+  for (int32_t k = 0; k < TINYML_HID_DIM; k++)
+  {
+    int32_t acc = (int32_t)TINYML_B1[k];
+    for (int32_t i = 0; i < TINYML_IN_DIM; i++)
+    {
+      acc += (int32_t)TINYML_W1[k][i] * (int32_t)xq[i];
+    }
+    if (acc <= 0)
+    {
+      hq[k] = 0;
+    }
+    else
+    {
+      int32_t v = acc >> 5;
+      hq[k] = (v > 127) ? 127 : (int8_t)v;
+    }
+  }
+
+  int32_t logits[TINYML_OUT_DIM];
+  uint8_t best_c = 0U;
+  int32_t best_v = -2147483647;
+  int32_t second_v = -2147483647;
+  for (uint8_t c = 0U; c < TINYML_OUT_DIM; c++)
+  {
+    int32_t acc = TINYML_B2[c];
+    for (int32_t k = 0; k < TINYML_HID_DIM; k++)
+    {
+      acc += (int32_t)TINYML_W2[c][k] * (int32_t)hq[k];
+    }
+    logits[c] = acc;
+    if (acc > best_v)
+    {
+      second_v = best_v;
+      best_v = acc;
+      best_c = c;
+    }
+    else if (acc > second_v)
+    {
+      second_v = acc;
+    }
+  }
+
+  int32_t margin = best_v - second_v;
+  int32_t prob = 55 + (margin >> 6);
+  if (prob < 50) prob = 50;
+  if (prob > 99) prob = 99;
+  (void)logits;
+  *out_cls = best_c;
+  *out_prob = (uint8_t)prob;
+}
+
+static uint8_t measure_tail_persistence(uint8_t ch)
+{
+  /* Sample 5 x 20 ms slices (100 ms total) on cleanest 1.0x mic without extra RAM */
+  int32_t slice_mean[5];
+  int32_t dc = g_hp_base_q[ch] >> 6;
+  uint16_t next_t = (uint16_t)TIM2->CNT;
+  for (int32_t s = 0; s < 5; s++)
+  {
+    int32_t sum = 0;
+    for (int32_t k = 0; k < 64; k++)
+    {
+      if (g_pause_requested) return 0U;
+      next_t = (uint16_t)(next_t + 300U);
+      while ((int16_t)((uint16_t)TIM2->CNT - next_t) < 0) {}
+      int32_t d = (int32_t)adc_read_ch(ch) - dc;
+      if (d < 0) d = -d;
+      sum += d;
+    }
+    slice_mean[s] = sum >> 6;
+    uart_send_stat();
+  }
+  int32_t floor = (int32_t)g_noise_floor[ch];
+  int32_t tail = (slice_mean[1] + slice_mean[2] + slice_mean[3] + slice_mean[4]) >> 2;
+  int32_t excess_tail = tail - floor;
+  if (excess_tail < 0) excess_tail = 0;
+  int32_t excess_head = g_ai_mean_abs - floor;
+  if (excess_head < 25) excess_head = 25;
+  int32_t pct = (excess_tail * 100) / excess_head;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return (uint8_t)pct;
+}
+
+static const char *tinyml_update_episode(int32_t angle, uint8_t cls, uint8_t tail_pct)
+{
+  uint32_t now = HAL_GetTick();
+  int32_t adiff = (g_ep_angle >= 0) ? (angle - g_ep_angle) : 180;
+  if (adiff < 0) adiff = -adiff;
+  if (adiff > 180) adiff = 360 - adiff;
+
+  uint32_t gap = now - g_ep_last_tick;
+  if (cls == TINYML_CLS_CLUTTER && g_ep_angle >= 0 && adiff > 35 && gap <= 450U)
+  {
+    /* Off-angle clutter right after a valid event -> room echo reflection */
+    return "ECHO_TAIL";
+  }
+
+  if (g_ep_angle >= 0 && adiff <= 35 && gap <= 2500U)
+  {
+    /* Join onto active spatial-temporal episode */
+    g_ep_last_tick = now;
+    if (cls == TINYML_CLS_IMPULSE && g_ep_imp_cnt < 99U) g_ep_imp_cnt++;
+    else if (cls == TINYML_CLS_SUSTAINED && g_ep_sus_cnt < 99U) g_ep_sus_cnt++;
+    else if (g_ep_clt_cnt < 99U) g_ep_clt_cnt++;
+  }
+  else
+  {
+    /* Start new episode */
+    g_ep_angle = angle;
+    g_ep_start_tick = now;
+    g_ep_last_tick = now;
+    g_ep_imp_cnt = (cls == TINYML_CLS_IMPULSE) ? 1U : 0U;
+    g_ep_sus_cnt = (cls == TINYML_CLS_SUSTAINED) ? 1U : 0U;
+    g_ep_clt_cnt = (cls == TINYML_CLS_CLUTTER) ? 1U : 0U;
+  }
+  (void)g_ep_start_tick;
+
+  if (cls == TINYML_CLS_CLUTTER) return "NOISE";
+  if (g_ep_imp_cnt >= 2U) return "RAPID_IMPACT";
+  if (g_ep_sus_cnt >= 2U || tail_pct >= 50U) return "CONTINUOUS";
+  if (cls == TINYML_CLS_IMPULSE) return "SINGLE_IMPULSE";
+  return "CONTINUOUS";
 }
 
 static void enter_paused_state(void)
@@ -1209,13 +1417,45 @@ int main(void)
       c0 = DWT->CYCCNT;
       int32_t angle_c = atan2_deg_c(u_east, u_north);
       uint32_t c_cycles = DWT->CYCCNT - c0;
+      (void)angle_c;
+
+      /* Firmware-level opposite-reflection flip guard (130-180 deg bounce within 650 ms) */
+      {
+        uint32_t hit_now = HAL_GetTick();
+        if (g_hit_prev_ang >= 0 && (hit_now - g_hit_prev_tick) <= 650U)
+        {
+          int32_t fdiff = angle_asm - g_hit_prev_ang;
+          if (fdiff < 0) fdiff = -fdiff;
+          if (fdiff > 180) fdiff = 360 - fdiff;
+          if (fdiff >= 130)
+          {
+            int32_t cdiff = (g_flip_cand_ang >= 0) ? (angle_asm - g_flip_cand_ang) : 180;
+            if (cdiff < 0) cdiff = -cdiff;
+            if (cdiff > 180) cdiff = 360 - cdiff;
+            if (g_flip_cand_ang < 0 || (hit_now - g_flip_cand_tick) > 750U || cdiff > 40)
+            {
+              g_flip_cand_ang = angle_asm;
+              g_flip_cand_tick = hit_now;
+              g_drop_count++;
+              snprintf(uart_buf, sizeof(uart_buf), "DROP,flip=%ld,prev=%ld\r\n",
+                       (long)angle_asm, (long)g_hit_prev_ang);
+              uart_print(uart_buf);
+              g_lockout_until_tick = hit_now + 120U;
+              uart_send_stat();
+              continue;
+            }
+          }
+        }
+        g_flip_cand_ang = -1;
+        g_hit_prev_ang = angle_asm;
+        g_hit_prev_tick = hit_now;
+      }
 
       /* Log to PC over USART1 (PA9 TX / PA10 RX @ 115200) */
       snprintf(uart_buf, sizeof(uart_buf), "%ld,%ld,%ld,%lu,%lu\r\n",
                (long)angle_asm, (long)dt12, (long)dt13,
                (unsigned long)asm_cycles, (unsigned long)c_cycles);
       uart_print(uart_buf);
-      (void)angle_c;
 
       /* Rotate 28BYJ-48 stepper if enabled (0 ms if motor OFF in Stage 2) */
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
@@ -1230,10 +1470,50 @@ int main(void)
                (long)angle_asm, (long)chg_deg, (long)motor_angle_deg());
       uart_print(uart_buf);
 
-      oled_show_event(angle_asm, chg_deg, dt12, dt13, asm_cycles, c_cycles);
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-      /* Non-blocking echo / motor noise lockout so 10 Hz mic sense stays live */
-      g_lockout_until_tick = HAL_GetTick() + (g_motor_en ? (HOLD_MS + LOCKOUT_MS) : 550U);
+      {
+        static const char *const k_cls_names[3] = {"CLUTTER", "IMPULSE", "SUSTAINED"};
+        uint8_t ai_cls = 1U, ai_prob = 75U;
+        tinyml_classify(g_last_n12, g_last_n13, g_last_n23, &ai_cls, &ai_prob);
+        uint8_t tail_pct = g_motor_en ? 0U : measure_tail_persistence(g_ai_ref_ch);
+        if (g_pause_requested)
+        {
+          enter_paused_state();
+          continue;
+        }
+        const char *pattern = tinyml_update_episode(angle_asm, ai_cls, tail_pct);
+        uint32_t now_tick = HAL_GetTick();
+        int32_t adiff = angle_asm - g_ai_prev_ang;
+        if (adiff < 0) adiff = -adiff;
+        if (adiff > 180) adiff = 360 - adiff;
+        if (ai_cls == g_ai_prev_cls && adiff <= 35 && (now_tick - g_ai_prev_tick) <= 2500U)
+        {
+          if (g_ai_burst < 99U) g_ai_burst++;
+        }
+        else
+        {
+          g_ai_burst = 1U;
+        }
+        g_ai_prev_cls = ai_cls;
+        g_ai_prev_ang = angle_asm;
+        g_ai_prev_tick = now_tick;
+        int32_t excess = g_ai_mean_abs - (int32_t)g_noise_floor[g_ai_ref_ch];
+        if (excess < 0) excess = 0;
+        int32_t prox_score = (excess * 100) / 180;
+        if (g_last_n23 >= 80 && excess >= 60) prox_score += 15;
+        if (prox_score > 100) prox_score = 100;
+        const char *prox_lbl = (prox_score >= 65) ? "NEAR" : (prox_score >= 28) ? "MID" : "FAR";
+        snprintf(uart_buf, sizeof(uart_buf), "AI,%ld,%u,%s,%u,%u,%s,%u,%ld,%ld,%ld,%s,%ld\r\n",
+                 (long)angle_asm, (unsigned)ai_cls, k_cls_names[ai_cls],
+                 (unsigned)ai_prob, (unsigned)g_ai_burst, pattern, (unsigned)tail_pct,
+                 (long)g_ai_crest, (long)g_ai_zcr, (long)g_ai_slope,
+                 prox_lbl, (long)prox_score);
+        uart_print(uart_buf);
+
+        oled_show_event(angle_asm, chg_deg, dt12, dt13, asm_cycles, c_cycles);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+        uint32_t guard_ms = (ai_cls == TINYML_CLS_SUSTAINED || tail_pct >= 45U) ? 260U : 180U;
+        g_lockout_until_tick = HAL_GetTick() + (g_motor_en ? (HOLD_MS + LOCKOUT_MS) : guard_ms);
+      }
       last_oled_tick = HAL_GetTick();
       uart_send_stat();
     }

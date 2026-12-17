@@ -24,6 +24,7 @@ export function connectStream(handlers) {
   es.addEventListener("hit", (e) => handlers.onHit?.(JSON.parse(e.data)));
   es.addEventListener("alert", (e) => handlers.onAlert?.(JSON.parse(e.data)));
   es.addEventListener("drop", (e) => handlers.onDrop?.(JSON.parse(e.data)));
+  es.addEventListener("wave", (e) => handlers.onWave?.(JSON.parse(e.data)));
   es.addEventListener("reload", () => location.reload());
   return es;
 }
