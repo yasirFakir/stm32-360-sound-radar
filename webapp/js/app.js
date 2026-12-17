@@ -101,16 +101,14 @@ function applySnapshot(d) {
 
   const portBadge = $("portBadge");
   if (portBadge) {
-    portBadge.textContent = d.connected ? (d.demo ? "SIMULATOR" : d.port) : "OFFLINE";
+    portBadge.textContent = d.connected ? d.port : "OFFLINE";
     portBadge.className = "m3-chip " + (d.connected ? "primary" : "");
   }
 
   const connBtn = $("connectBtn");
   const discBtn = $("disconnectBtn");
-  const demoBtn = $("demoBtn");
-  if (connBtn) connBtn.disabled = !!(d.connected && !d.demo);
+  if (connBtn) connBtn.disabled = !!d.connected;
   if (discBtn) discBtn.disabled = !d.connected;
-  if (demoBtn) demoBtn.textContent = d.demo ? "STOP DEMO" : "START DEMO";
 
   $("kpiBearing").textContent = `${d.targetDeg ?? 0}°`;
   $("kpiMotorSub").textContent = `Motor: ${d.motorDeg ?? 0}° | Δ ${d.lastChgDeg >= 0 ? "+" : ""}${d.lastChgDeg ?? 0}°`;
@@ -172,11 +170,6 @@ $("disconnectBtn")?.addEventListener("click", async () => {
   const res = await apiCall("/api/disconnect", "POST", {});
   if (res.ok) applySnapshot(res.state);
   showToast("Disconnected");
-});
-$("demoBtn")?.addEventListener("click", async () => {
-  const enable = !(appState.data && appState.data.demo);
-  const res = await apiCall("/api/demo", "POST", { enable });
-  if (res.ok) applySnapshot(res.state);
 });
 
 document.querySelectorAll(".view-tab-btn").forEach((btn) => {

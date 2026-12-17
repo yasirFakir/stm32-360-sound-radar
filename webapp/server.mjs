@@ -82,8 +82,6 @@ class RadarHub {
     this.serialFd = null;
     this.serialStream = null;
     this.serialBuf = "";
-    this.demoTimer = null;
-    this.demoEnabled = false;
     this.recentValidHits = [];
     this.motionTrail = [];
     this.waveBuf = null;
@@ -100,7 +98,6 @@ class RadarHub {
       connected: false,
       port: "",
       baud: 115200,
-      demo: false,
       motorDeg: 0,
       targetDeg: 0,
       lastChgDeg: 0,
@@ -583,7 +580,6 @@ class RadarHub {
   }
 
   connectSerial(port, baud = 115200) {
-    this.stopDemo();
     this.disconnectSerial();
 
     execFileSync("stty", [
@@ -618,7 +614,6 @@ class RadarHub {
     this.state.connected = true;
     this.state.port = port;
     this.state.baud = baud;
-    this.state.demo = false;
     this.state.mode = "PAUSED";
     this.state.waveDump = false;
     this.state.motorEn = false;
@@ -640,7 +635,7 @@ class RadarHub {
     }
     this.state.connected = false;
     this.state.port = "";
-    if (!this.state.demo) this.state.mode = "DISCONNECTED";
+    this.state.mode = "DISCONNECTED";
     this.broadcast("state", this.snapshot());
   }
 
@@ -648,10 +643,6 @@ class RadarHub {
     const clean = (cmd || "").trim();
     if (!clean) return { ok: false, error: "Empty command" };
 
-    if (this.demoEnabled) {
-      this._handleDemoCommand(clean);
-      return { ok: true, target: "demo", cmd: clean };
-    }
     if (this.serialFd === null) {
       return { ok: false, error: "Serial port is not connected" };
     }
@@ -662,90 +653,6 @@ class RadarHub {
       return { ok: true, target: "serial", cmd: clean };
     } catch (err) {
       return { ok: false, error: err.message };
-    }
-  }
-
-  startDemo() {
-    this.disconnectSerial();
-    this.stopDemo();
-    this.demoEnabled = true;
-    this.state.demo = true;
-    this.state.connected = true;
-    this.state.port = "SIMULATOR";
-    this.state.mode = "PAUSED";
-    this.state.motorDeg = 0;
-    this.state.targetDeg = 0;
-    this.state.events = 0;
-    this.state.drops = 0;
-    this._appendRaw("[SIM] Acoustic Simulator started (PAUSED). Click START LISTENING (A).");
-
-    this.demoTimer = setInterval(() => {
-      if (!this.demoEnabled) return;
-      const mtr = this.state.motorDeg;
-      const ev = this.state.events;
-      const dr = this.state.drops;
-      if (this.state.mode !== "LISTEN") {
-        const n = () => 18 + Math.floor(Math.random() * 22);
-        this.processLine(`STAT,PAUSED,${mtr},${n()},${n()},${n()},150,${ev},${dr},111,2049,2051,2035`);
-        return;
-      }
-      const r = Math.random();
-      if (r < 0.22) {
-        const ang = Math.floor(Math.random() * 360);
-        const dt12 = Math.floor((Math.random() - 0.5) * 900);
-        const dt13 = Math.floor((Math.random() - 0.5) * 900);
-        let chg = ang - mtr;
-        if (chg > 180) chg -= 360;
-        if (chg < -180) chg += 360;
-        this.processLine(`${ang},${dt12},${dt13},34,${210 + Math.floor(Math.random() * 55)}`);
-        this.processLine(`CHG,${ang},${chg},${ang}`);
-        this.processLine(`STAT,LISTEN,${ang},${240 + Math.floor(Math.random() * 400)},${220 + Math.floor(Math.random() * 400)},${230 + Math.floor(Math.random() * 400)},150,${ev + 1},${dr},111,2049,2051,2035`);
-      } else if (r < 0.30) {
-        this.processLine(`DROP,d12=12,d13=-45,n=22/31/18`);
-      } else {
-        const n = () => 28 + Math.floor(Math.random() * 50);
-        this.processLine(`STAT,LISTEN,${mtr},${n()},${n()},${n()},150,${ev},${dr},111,2049,2051,2035`);
-      }
-    }, 300);
-
-    const snap = this.snapshot();
-    this.broadcast("state", snap);
-    return snap;
-  }
-
-  stopDemo() {
-    this.demoEnabled = false;
-    if (this.demoTimer) {
-      clearInterval(this.demoTimer);
-      this.demoTimer = null;
-    }
-    this.state.demo = false;
-    if (this.serialFd === null) {
-      this.state.connected = false;
-      this.state.port = "";
-      this.state.mode = "DISCONNECTED";
-    }
-    this.broadcast("state", this.snapshot());
-  }
-
-  _handleDemoCommand(cmd) {
-    const k = cmd[0].toUpperCase();
-    this.processLine(`KEY,${k}`);
-    if (k === "A") {
-      if (this.state.mode === "LISTEN") {
-        this.processLine("KEY,PAUSED");
-        this.processLine("MTR_POS,0");
-      } else {
-        this.processLine("KEY,RESUMED");
-      }
-    } else if (k === "W") {
-      this.processLine(this.state.waveDump ? "WAVE_DUMP,OFF" : "WAVE_DUMP,ON");
-    } else if (k === "M") {
-      this.processLine(this.state.motorEn ? "MOTOR,OFF" : "MOTOR,ON");
-    } else if (k === "1" || k === "2" || k === "3") {
-      const target = k === "1" ? 0 : k === "2" ? 240 : 120;
-      this.processLine("KEY,PAUSED");
-      this.processLine(`MTR_POS,${target}`);
     }
   }
 
@@ -863,14 +770,8 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (urlPath === "/api/disconnect") {
-      HUB.stopDemo();
       HUB.disconnectSerial();
       return sendJson(res, { ok: true, state: HUB.snapshot() });
-    }
-    if (urlPath === "/api/demo") {
-      const enable = payload.enable !== false;
-      const state = enable ? HUB.startDemo() : (HUB.stopDemo(), HUB.snapshot());
-      return sendJson(res, { ok: true, state });
     }
     if (urlPath === "/api/command") {
       const resCmd = HUB.sendCommand(String(payload.cmd || ""));
