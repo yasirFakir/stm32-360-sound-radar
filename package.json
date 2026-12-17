@@ -1,0 +1,10 @@
+{
+  "name": "stm32-360-sound-radar-webapp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch webapp/server.mjs",
+    "start": "node webapp/server.mjs"
+  }
+}

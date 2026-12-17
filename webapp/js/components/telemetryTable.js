@@ -1,0 +1,90 @@
+let lastHistKey = "";
+let lastRawKey = "";
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function initTelemetryConsole({ onClear, onCopy, onSendTx }) {
+  document.querySelectorAll(".m3-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".m3-tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(btn.dataset.tab)?.classList.add("active");
+    });
+  });
+
+  document.getElementById("clearLogsBtn")?.addEventListener("click", onClear);
+  document.getElementById("copyLogsBtn")?.addEventListener("click", onCopy);
+  document.getElementById("txForm")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("txInput");
+    const val = input?.value.trim();
+    if (val) {
+      onSendTx(val);
+      input.value = "";
+    }
+  });
+}
+
+export function resetConsoleDiffKeys() {
+  lastHistKey = "";
+  lastRawKey = "";
+}
+
+export function renderTelemetryConsole(d) {
+  const hist = d.history || [];
+  const lastH = hist.length ? hist[hist.length - 1] : null;
+  const hKey = `${hist.length}|${lastH ? `${lastH.ts}:${lastH.kind}:${lastH.angle ?? ""}:${lastH.chg ?? ""}` : ""}`;
+  if (hKey !== lastHistKey) {
+    lastHistKey = hKey;
+    const tbody = document.getElementById("eventsTbody");
+    if (tbody) {
+      if (!hist.length) {
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px;opacity:0.6;">Waiting for telemetry...</td></tr>';
+      } else {
+        tbody.innerHTML = hist.slice(-60).reverse().map((h) => {
+          let cls = "";
+          if (h.kind === "HIT") cls = "success";
+          else if (h.kind === "DROP") cls = "error";
+          else if (h.kind === "KEY") cls = "primary";
+          const chg = h.chg !== undefined && h.kind === "HIT" ? `${h.chg >= 0 ? "+" : ""}${h.chg}°` : "--";
+          return `<tr>
+            <td>${escapeHtml(h.ts || "")}</td>
+            <td><span class="m3-chip ${cls}">${escapeHtml(h.kind)}</span></td>
+            <td><strong>${h.angle !== undefined ? `${h.angle}°` : "--"}</strong></td>
+            <td>${chg}</td>
+            <td>${h.dt12 !== undefined ? h.dt12 : "--"}</td>
+            <td>${h.dt13 !== undefined ? h.dt13 : "--"}</td>
+            <td>${h.asmCyc !== undefined ? h.asmCyc : "--"}</td>
+            <td>${h.cCyc !== undefined ? h.cCyc : "--"}</td>
+            <td>${escapeHtml(h.detail || "")}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+  }
+
+  const lines = d.rawLines || [];
+  const lastR = lines.length ? lines[lines.length - 1] : null;
+  const rKey = `${lines.length}|${lastR ? `${lastR.ts}:${lastR.line}` : ""}`;
+  if (rKey !== lastRawKey) {
+    lastRawKey = rKey;
+    const box = document.getElementById("terminalBox");
+    if (box) {
+      const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.innerHTML = lines.slice(-100).map((entry) => {
+        let cls = "";
+        if (entry.line.startsWith("DROP")) cls = "drop";
+        else if (entry.line.startsWith("STAT")) cls = "stat";
+        else if (entry.line.startsWith("KEY") || entry.line.startsWith("[") || entry.line.startsWith("WAVE_")) cls = "key";
+        else if (/^-?\d+,/.test(entry.line)) cls = "hit";
+        return `<div class="t-line ${cls}">[${escapeHtml(entry.ts)}] ${escapeHtml(entry.line)}</div>`;
+      }).join("");
+      if (nearBottom) box.scrollTop = box.scrollHeight;
+    }
+    const cnt = document.getElementById("serialCountBadge");
+    if (cnt) cnt.textContent = `${lines.length} LINES`;
+  }
+}

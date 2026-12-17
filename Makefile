@@ -22,7 +22,7 @@ TARGET = stm32-360-sound-radar
 # debug build?
 DEBUG = 1
 # optimization
-OPT = -Og
+OPT = -Os
 
 
 #######################################

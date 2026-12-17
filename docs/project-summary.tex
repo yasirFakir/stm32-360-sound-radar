@@ -1,0 +1,268 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.8in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{RGB}{24,78,132}
+\definecolor{muted}{RGB}{90,98,106}
+\definecolor{codebg}{RGB}{246,248,250}
+\definecolor{codeborder}{RGB}{216,222,228}
+
+\lstset{
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\textcolor{muted}{STM32 360$^\circ$ Sound Radar --- Complete Project Record}}
+\rhead{\small\textcolor{muted}{CSE 331 $\cdot$ Group 4 (NSU)}}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlist[itemize]{nosep,leftmargin=1.4em}
+\setlist[enumerate]{nosep,leftmargin=1.6em}
+\emergencystretch=2em
+
+\title{\vspace{-1.2cm}\textbf{\LARGE STM32 360$^\circ$ Sound Radar}\\[4pt]
+\large Complete Development, Troubleshooting, Firmware \& Engineering Summary\\
+\normalsize\textcolor{muted}{CSE 331 --- Microprocessor Interfacing \& Embedded System (Group 4, North South University)}}
+\author{Yasir Fakir \quad $\cdot$ \quad Repository: \href{https://github.com/yasirFakir/stm32-360-sound-radar}{\texttt{yasirFakir/stm32-360-sound-radar}}}
+\date{October 30, 2026 -- December 15, 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+This document records the complete end-to-end engineering journey of the \textbf{STM32 360$^\circ$ Sound Radar (Acoustic-Guided Security \& Camera Cueing System)} from initial Linux toolchain setup (CachyOS / Arch Linux) and preliminary microcontroller peripheral labs through final 3-microphone Time Difference of Arrival (TDOA) waveform cross-correlation, ARM Thumb-2 Assembly optimization, matrix keypad integration, hardware debugging, GitHub deployment, real-time responsiveness fixes, and long-range security/anti-echo design analysis.
+\end{abstract}
+
+\tableofcontents
+\vspace{0.5em}
+\hrule
+
+% ==============================================================================
+\section{System Overview \& Final Hardware Architecture}
+% ==============================================================================
+
+\subsection{Project Goal}
+Build an autonomous embedded acoustic cueing turret powered by an STM32 Blue Pill microcontroller that listens continuously to three omnidirectional electret microphones arranged in a \textbf{25\,cm equilateral triangle} ($120^\circ$ apart), extracts inter-channel time delays ($\Delta t_{12}, \Delta t_{13}$) via waveform cross-correlation, calculates the exact $0^\circ$--$359^\circ$ bearing using a custom ARM Thumb-2 Assembly \texttt{atan2} lookup table, and rotates a 28BYJ-48 stepper motor (holding a camera/laser cueing mount) via the shortest rotational path.
+
+\subsection{Target Silicon \& Memory Budget}
+Although sold as an \texttt{STM32F103C8T6} (\texttt{20\,KB} RAM / \texttt{64\,KB} Flash), hardware probing revealed a Low-Density \textbf{\texttt{STM32F103C6}} (\texttt{chipid: 0x412}):
+\begin{itemize}
+  \item \textbf{CPU:} ARM Cortex-M3 @ $72\text{ MHz}$ (HSE $8\text{ MHz}$ $\times 9$ PLL, \texttt{APB1 = 36\,MHz}, \texttt{APB2 = 72\,MHz}, \texttt{ADC = 12\,MHz})
+  \item \textbf{Memory:} \texttt{32\,KiB} Flash (\texttt{0x08000000}), \texttt{10\,KiB} SRAM (\texttt{0x20000000}--\texttt{0x20002800})
+  \item \textbf{Latest Compiled Firmware Footprint:} \texttt{text = 22,064\,B}, \texttt{data = 136\,B}, \texttt{bss = 6,656\,B} (\texttt{28,856\,B} total ELF sections; \texttt{22,200\,B} flashed to device).
+\end{itemize}
+
+\subsection{Complete Hardware Pinout}
+\begin{table}[ht!]
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}p{3.6cm}p{1.7cm}p{3.1cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Peripheral} & \textbf{Module Pin} & \textbf{Blue Pill Pin} & \textbf{Configuration / Notes} \\
+\midrule
+MAX4466 Mic 1 (Front, $0^\circ$) & \texttt{OUT} & \texttt{PA0} & \texttt{ADC1\_IN0}, \texttt{3.3V} bias ($\approx \text{VCC}/2$) \\
+MAX4466 Mic 2 (Rear-Left, $240^\circ$) & \texttt{OUT} & \texttt{PA1} & \texttt{ADC1\_IN1}, 7.5 cycles sampling \\
+MAX4466 Mic 3 (Rear-Right, $120^\circ$) & \texttt{OUT} & \texttt{PA2} & \texttt{ADC1\_IN2}, 7.5 cycles sampling \\
+ULN2003 Stepper Driver & \texttt{IN1..IN4} & \texttt{PA4..PA7} & 4-step full drive, dedicated \texttt{5V} rail \\
+SSD1306 0.96'' OLED & \texttt{SCL, SDA} & \texttt{PB8, PB9} & Remapped \texttt{I2C1} (\texttt{100\,kHz}, \texttt{AFIO\_REMAP\_I2C1\_ENABLE}) \\
+4$\times$4 Keypad Cols (\texttt{1,2,3,A}) & Pins 5--8 & \texttt{PB3, PA15,\newline PA12, PA11} & Push-pull outputs (\texttt{SWJ\_NOJTAG}, overrides \texttt{R10}) \\
+4$\times$4 Keypad Rows (Row 1) & Pins 1--4 & \texttt{PB7, PB6,\newline PB5, PB4} & Inputs w/ Pull-Down (\texttt{PB7} polled) \\
+USB-to-TTL (FT232RL) & \texttt{RX, TX} & \texttt{PA9, PA10} & \texttt{USART1} @ \texttt{115200} baud (\texttt{RX$\leftarrow$PA9}, \texttt{TX$\rightarrow$PA10}, \texttt{VCC} unplugged) \\
+650\,nm Laser Module & \texttt{S} & \texttt{PB12} & \texttt{GPIO\_Output} (optional target pointer) \\
+On-Board Status LED & Active-LOW & \texttt{PC13} & \texttt{RESET} turns ON, \texttt{SET} turns OFF \\
+ST-LINK V2 Debugger & \texttt{SWDIO, SWCLK} & \texttt{PA13, PA14} & SWD preserved via \texttt{SWJ\_NOJTAG} \\
+\bottomrule
+\end{tabularx}
+\caption{Final pin assignment on the STM32F103C6 Blue Pill.}
+\end{table}
+
+% ==============================================================================
+\section{Phase 1: CachyOS Linux Toolchain \& Chip Mismatch (Oct 30--31, 2026)}
+% ==============================================================================
+
+\begin{enumerate}
+  \item \textbf{Native Linux Toolchain Installation:} Installed \texttt{arm-none-eabi-gcc}, \texttt{arm-none-eabi-newlib}, \texttt{arm-none-eabi-binutils}, \texttt{arm-none-eabi-gdb}, \texttt{stlink} (\texttt{st-flash}, \texttt{st-info}), \texttt{openocd}, \texttt{dfu-util}, \texttt{picocom}, and \texttt{minicom} on CachyOS, alongside STM32CubeIDE (\texttt{2.2.0}) and STM32CubeMX.
+  \item \textbf{Windows-Only IDE Targets (\texttt{EWARM} / \texttt{MDK-ARM}):} CubeMX projects generated for Keil (\texttt{MDK-ARM}) or IAR (\texttt{EWARM}) do not build natively on Linux, and Eclipse/STM32CubeIDE import disabled the build hammer. Resolved by setting CubeMX \emph{Project Manager $\rightarrow$ Toolchain/IDE} to \textbf{\texttt{Makefile}} for CLI builds (\texttt{make}) and \texttt{st-flash} programming.
+  \item \textbf{\texttt{stm32cubemx} AUR Launcher Crash:} Launching \texttt{/usr/bin/stm32cubemx} failed with \texttt{exec: archlinux-java-run: not found}. Fixed by invoking the installed OpenJDK 21 runtime directly (\texttt{exec java -jar /opt/stm32cubemx/STM32CubeMX "\$@"}).
+  \item \textbf{Silent Boot HardFault (\texttt{STM32F103C8} vs.\ \texttt{STM32F103C6}):} Firmware compiled cleanly and verified in flash, yet nothing ran after reset (even a bare \texttt{PC13} blink failed). Probing with \texttt{st-info --probe} exposed the actual silicon:
+\begin{lstlisting}
+STM32F1xx_LD: 10 KiB SRAM, 32 KiB flash in at least 1 KiB pages.
+chipid: 0x412
+\end{lstlisting}
+  Because the default linker script set \texttt{RAM LENGTH = 20K}, initial \texttt{\_estack = 0x20005000} pointed outside physical SRAM (\texttt{0x20002800}), causing an immediate HardFault before \texttt{main()}. Updated \texttt{STM32F103xx\_FLASH.ld} to \texttt{RAM = 10K}, \texttt{FLASH = 32K}, and switched CubeMX target selection to \texttt{STM32F103C6Tx}.
+  \item \textbf{Boot Jumpers \& \texttt{stlink-gui} Halting:} Verified \texttt{BOOT0 = 0} and \texttt{BOOT1 = 0} for flash boot, resolved \texttt{unable to claim} errors caused by \texttt{stlink-gui} locking USB access and halting the core, and noted \texttt{NRST not connected $\rightarrow$ software reset via AIRCR}.
+\end{enumerate}
+
+% ==============================================================================
+\section{Phase 2: Peripheral Bring-Up \& Course Lab Milestones (Dec 12, 2026)}
+% ==============================================================================
+
+Before building the acoustic array, all core peripherals were individually validated on the Blue Pill:
+\begin{itemize}
+  \item \textbf{\texttt{PC13} LED Blink:} Learned that Blue Pill \texttt{PC13} is wired active-LOW (\texttt{RESET} = LED ON, \texttt{SET} = LED OFF). Identified a code bug where calling \texttt{WritePin(RESET)} immediately followed by \texttt{TogglePin()} without an intervening delay left the LED off $99.99\%$ of the time.
+  \item \textbf{SSD1306 I$^2$C OLED (\texttt{oled\_hello}):}
+    \begin{itemize}
+      \item Fixed \texttt{Makefile:59: *** missing separator} caused by spaces instead of a literal \texttt{TAB}.
+      \item Diagnosed truncated rightmost characters on \texttt{"Hello World!"}: \texttt{ssd1306\_I2C\_WriteMulti()} used a hardcoded \texttt{10\,ms} \texttt{HAL\_I2C\_Master\_Transmit()} timeout, whereas transmitting 1 full page ($1\text{ control} + 128\text{ data bytes} = 129\text{ bytes}$) at \texttt{100\,kHz} takes $\approx 11.6\text{ ms}$. Increased the timeout in \texttt{Core/Src/ssd1306.c} to \texttt{100\,ms}.
+      \item Fixed random OLED pixel snow/glitches on cold boot by adding \texttt{HAL\_Delay(100)} before \texttt{SSD1306\_Init()} so the internal display charge pump finishes stabilizing.
+    \end{itemize}
+  \item \textbf{DHT11 Temperature Sensor (\texttt{temp\_sensor} on \texttt{PB0}):} Fixed \texttt{Error: 2} checksum failure caused by \texttt{TIM2} running at $72\text{ MHz}$ with \texttt{Prescaler = 0} instead of \texttt{71} ($1\,\mu\text{s}$ per tick).
+  \item \textbf{HC-SR04 Ultrasonic Distance Display (\texttt{ultrasonic\_oled}):} Used a $5\text{V}$-tolerant (\texttt{FT}) pin (\texttt{PA9}) for the $5\text{V}$ \texttt{ECHO} pulse rather than $3.3\text{V}$-only \texttt{PA0--PA7} pins.
+  \item \textbf{Laser (\texttt{650\,nm}) + Servo (\texttt{SG90} $360^\circ$) to Stepper (\texttt{28BYJ-48}) Migration:}
+    \begin{itemize}
+      \item \textbf{Power starvation:} Sharing the ST-LINK \texttt{5.0V} pin between the SG90 servo and laser dropped rail voltage, causing buzzing with zero rotation; solved with a dedicated \texttt{5V} rail and common \texttt{GND}.
+      \item \textbf{Lack of position feedback:} The $360^\circ$ continuous-rotation SG90 interprets PWM purely as velocity/direction (\texttt{1000/1500/2000\,$\mu$s}), not angle. Timed rotation drifted badly (especially with an extra $\sim 95\text{ ms}$ blocking OLED update per frame), making $1^\circ$--$2^\circ$ or repeatable $90^\circ$ control impossible.
+      \item \textbf{Migration:} Selected the \textbf{28BYJ-48 5V stepper motor + ULN2003} (\texttt{2048} full steps per $360^\circ$, $0.176^\circ$/step) on \texttt{PA4--PA7}, adding \texttt{stepper\_release()} to de-energize coils between moves.
+    \end{itemize}
+\end{itemize}
+
+% ==============================================================================
+\section{Phase 3: Acoustic Hardware Setup \& Sensor Debugging (Dec 14, 2026)}
+% ==============================================================================
+
+\subsection{Why MAX4466 Replaced LM393 Digital Triggers}
+The original plan expected digital comparator boards (\texttt{LM393}) triggering \texttt{TIM2} input capture rising edges. However, the purchased \textbf{MAX4466} modules output pure analog audio centered at $\text{VCC}/2$ ($\approx 1.65\text{ V}$, reading $\approx 2048\text{--}2290$ on 12-bit ADC), which sits in the undefined digital threshold zone. Switched \texttt{PA0}, \texttt{PA1}, and \texttt{PA2} to \texttt{ADC1} analog inputs clocked at \texttt{12\,MHz} (\texttt{PCLK2 / 6}).
+
+\subsection{USB-to-TTL Telemetry (\texttt{FT232RL}) \& Un-Soldered Blue Pill USB}
+The Blue Pill's on-board micro-USB port was unsoldered/unused, so serial debugging moved to an \texttt{FT232RL} USB-to-TTL adapter wired to \texttt{USART1} (\texttt{115200} baud): \texttt{GND $\rightarrow$ GND}, \texttt{RX $\rightarrow$ PA9}, \texttt{TX $\rightarrow$ PA10}. Kept the adapter's \texttt{VCC/3.3V/5V} pin \textbf{unplugged} whenever ST-LINK V2 already powered the Blue Pill to prevent dual-regulator contention. Monitored live CSV output on Linux with \texttt{picocom -b 115200 /dev/ttyUSB0} after adding the user to \texttt{uucp}.
+
+\subsection{Hardware Bring-Up Bugs Diagnosed \& Solved}
+\begin{enumerate}
+  \item \textbf{Disconnect Detection (\texttt{ERR MIC:2}) \& Loose Wiring:} Added boot calibration (\texttt{calibrate\_mics()}, 256-sample average per channel) enforcing $900 \le \text{base} \le 3200$. Caught loose Mic 2 wiring (\texttt{ERR MIC:2} appearing on USB bump) and a loose motor \texttt{5V} wire.
+  \item \textbf{Asymmetric \texttt{PA2} Sensitivity (\texttt{1.5} vs.\ \texttt{7.5} ADC Cycles):} Mic 3 (\texttt{PA2}) showed dramatically lower noise peaks than Mic 1 (\texttt{PA0}) even after physically swapping Mic 1 and Mic 3 modules (\emph{swapped mic 1 at place of mic 3 still gave low sound}). Root cause: \texttt{MX\_ADC1\_Init()} only set \texttt{ADC\_SAMPLETIME\_7CYCLES\_5} on \texttt{ADC\_CHANNEL\_0}, leaving \texttt{ADC\_CHANNEL\_1} and \texttt{ADC\_CHANNEL\_2} at the \texttt{1.5}-cycle reset default. Explicitly configured \texttt{7.5} cycles on all 3 channels, balancing baselines cleanly (e.g., \texttt{BASE,2049,2051,2035}).
+  \item \textbf{OLED Live Telemetry:} Added bottom-line live noise peak display (\texttt{N: p0 p1 p2}), event/drop counters (\texttt{E:/D:}), motor angle (\texttt{MTR:}), degree change (\texttt{CHG:}), and boot \texttt{ALIGN -> MIC 1} prompt assuming initial $0^\circ$ alignment.
+  \item \textbf{180$^\circ$ Fallback Test to Full 360$^\circ$ Geometry:} Temporarily tested a $180^\circ$ front arc, then laid out a precision paper template for a \textbf{25\,cm equilateral triangle} ($120^\circ$ spacing, vertical mic orientation) covering full $360^\circ$ with shortest-path motor wrapping ($\pm 1024$ steps so wires never twist).
+\end{enumerate}
+
+% ==============================================================================
+\section{Phase 4: Waveform Cross-Correlation TDOA \& ARM Assembly (Dec 14--15)}
+% ==============================================================================
+
+\subsection{Why Threshold Timestamps Failed vs.\ Waveform Capture}
+Simple threshold-crossing timestamps suffered from early noise triggers, varying mic gains, and missed quiet speech. Replaced it with true waveform capture in \texttt{capture\_sound\_wave()}:
+\begin{itemize}
+  \item \textbf{Sampling Rate:} Hardware \texttt{TIM2} ($1\,\mu\text{s}$ tick) paces 3-channel sequential ADC reads every \texttt{SAMPLE\_PERIOD\_US = 12\,$\mu$s} ($\approx \mathbf{83.3\text{ kHz}}$ per microphone).
+  \item \textbf{Pre-Trigger Circular Buffer:} \texttt{WAVE\_LEN = 240} samples ($2.88\text{ ms}$ total window), keeping \texttt{PRE\_TRIG\_LEN = 64} samples ($768\,\mu\text{s}$) prior to trigger.
+  \item \textbf{DC Removal \& Skew Compensation:} Unwraps \texttt{g\_ring[3][240]} into \texttt{g\_wave[3][240]}, removes per-window DC mean, and compensates for measured sequential single-ADC skew (\texttt{g\_ch\_skew\_us}, adding $+\tau_{\text{skew}}$ to $\Delta t_{12}$ and $+2\tau_{\text{skew}}$ to $\Delta t_{13}$).
+  \item \textbf{Cross-Correlation \& Parabolic Interpolation:} \texttt{xcorr\_lag\_us()} correlates \texttt{i = 65..174} across lags $k \in [-65, +65]$ ($\pm 780\,\mu\text{s}$, covering the \texttt{729\,$\mu$s} physical transit limit across \texttt{25\,cm} at $343\text{ m/s}$), then fits a parabola to $(y_{k-1}, y_k, y_{k+1})$ clamped to $\delta \in [-0.5, +0.5]$ for $\approx 1\text{--}2\,\mu\text{s}$ resolution. Rejects spreads outside \texttt{MIN\_SPREAD\_US = 20} to \texttt{VALIDITY\_GATE\_US = 780\,$\mu$s} (\texttt{DROP,...}).
+\end{itemize}
+
+\subsection{Equilateral Triangle TDOA Math \& ARM Assembly Optimization}
+Corrected an initial scaling bug where missing the \texttt{1/3} factor on \texttt{u\_north} compressed bearings near $0^\circ/180^\circ$. For Mic 1 = $0^\circ$, Mic 3 = $120^\circ$, Mic 2 = $240^\circ$:
+\[
+u_{\text{east}} = \frac{\Delta t_{12} - \Delta t_{13}}{\sqrt{3}} \approx \frac{(\Delta t_{12} - \Delta t_{13}) \cdot 18919}{32768},
+\qquad
+u_{\text{north}} = \frac{\Delta t_{12} + \Delta t_{13}}{3} \approx \frac{(\Delta t_{12} + \Delta t_{13}) \cdot 10923}{32768}
+\]
+The bearing is computed via \texttt{atan2\_deg\_asm(u\_east, u\_north)} in \texttt{Core/Src/atan2\_asm.s} (256-entry \texttt{.byte} LUT + octant symmetry) and benchmarked live against C \texttt{atan2f()} via \texttt{DWT->CYCCNT}:
+\begin{itemize}
+  \item \textbf{ARM Thumb-2 Assembly LUT:} \textbf{76--88 CPU cycles}
+  \item \textbf{Standard C \texttt{atan2f()} (soft-float on Cortex-M3):} \textbf{1,990--3,445 CPU cycles} ($\approx 25\text{--}42\times$ speedup)
+\end{itemize}
+
+% ==============================================================================
+\section{Phase 5: Keypad Integration \& Blue Pill \texttt{PA12} Pull-Up Bug (Dec 15)}
+% ==============================================================================
+
+\begin{enumerate}
+  \item \textbf{Finding an Uninterrupted 8-Pin Block:} Moving OLED \texttt{I2C1} from \texttt{PB6/PB7} to \texttt{PB8/PB9} (\texttt{\_\_HAL\_AFIO\_REMAP\_I2C1\_ENABLE()}) opened \texttt{PA11, PA12, PA15, PB3, PB4, PB5, PB6, PB7} as a contiguous 8-pin keypad header.
+  \item \textbf{Freeing JTAG Pins:} Enabled \texttt{\_\_HAL\_AFIO\_REMAP\_SWJ\_NOJTAG()} so \texttt{PA15}, \texttt{PB3}, and \texttt{PB4} function as standard GPIO while keeping ST-LINK SWD (\texttt{PA13/PA14}) active.
+  \item \textbf{Fixing Phantom \texttt{'3'} Keypress (\texttt{PA12} / \texttt{R10} $1.5\text{ k}\Omega$ Pull-Up):} Pressing \texttt{'1'} caused the OLED to later report \texttt{LAST KEY: 3} and spin to Mic 3 ($120^\circ$). On Blue Pill boards, \texttt{PA12} (\texttt{USB D+}) has a hardwired $1.5\text{ k}\Omega$ pull-up resistor (\texttt{R10}) to $+3.3\text{V}$, which overpowered the MCU's internal $\approx 40\text{ k}\Omega$ pull-down when \texttt{PA12} was configured as an input. \textbf{Fix (zero wiring changes):} reversed scan polarity so \texttt{PB3, PA15, PA12, PA11} are \emph{push-pull outputs} driving strong LOW/HIGH over \texttt{R10}, and Row 1 (\texttt{PB7}) is the pull-down input.
+  \item \textbf{1-Row Control State Machine \& Threshold Tuning:} Replaced \texttt{'*'} with \texttt{'A'} (1-row scan only: \texttt{'1', '2', '3', 'A'} with \texttt{30\,ms} edge debounce), booting into \texttt{PAUSED} (\texttt{1}$\rightarrow 0^\circ$ Mic 1, \texttt{2}$\rightarrow 240^\circ$ Mic 2, \texttt{3}$\rightarrow 120^\circ$ Mic 3), verified Mic 2 vs.\ Mic 3 physical orientation, and raised \texttt{SOUND\_THRESH} to \texttt{220} to tolerate music/room noise.
+\end{enumerate}
+
+% ==============================================================================
+\section{Phase 6: GitHub Release, Real-Time \texttt{'A'} Pause, Blind Time \& HPF (Dec 15)}
+% ==============================================================================
+
+\subsection{GitHub Publication (\texttt{a11f91e})}
+Renamed project to \texttt{stm32-360-sound-radar}, created \texttt{.gitignore} (ignoring \texttt{build/} while tracking prebuilt \texttt{firmware/stm32-360-sound-radar.hex}), authored \texttt{README.md} and a 7-file \texttt{docs/} troubleshooting suite, and pushed via \texttt{gh} CLI to \href{https://github.com/yasirFakir/stm32-360-sound-radar}{\texttt{https://github.com/yasirFakir/stm32-360-sound-radar}}.
+
+\subsection{Real-Time \texttt{'A'} Pause \& Auto-Return to Mic 1 (\texttt{6935c4a})}
+\begin{itemize}
+  \item \textbf{Bug:} Once running (\texttt{g\_paused = 0}), pressing \texttt{'A'} did not pause because the loop blocked inside \texttt{capture\_sound\_wave()} (\texttt{250\,ms}), \texttt{SSD1306\_UpdateScreen()} ($\approx 93\text{ ms}$), \texttt{stepper\_goto\_angle()} (up to \texttt{3.07\,s}), \texttt{HOLD\_MS} (\texttt{900\,ms}), and \texttt{LOCKOUT\_MS} (\texttt{350\,ms}); additionally, pressing \texttt{'A'} previously toggled pause without homing back to Mic 1.
+  \item \textbf{Zero-Performance-Loss Fix:} Implemented \texttt{keypad\_systick\_1ms()} inside \texttt{SysTick\_Handler()} polling \emph{only} column \texttt{'A'} (\texttt{PA11 $\rightarrow$ PB7}) once every \texttt{10\,ms} ($< 0.1\%$ CPU), \textbf{automatically gated off (\texttt{g\_capturing\_wave = 1})} during the \texttt{2.1\,ms} triggered ADC capture burst so waveform sampling timing stays undisturbed. Added release-arming (\texttt{g\_a\_armed}), step-by-step \texttt{g\_current\_steps} tracking, \texttt{delay\_ms\_check\_pause()}, and \texttt{enter\_paused\_state()} to display \texttt{PAUSING -> MIC 1}, rotate cleanly back to $0^\circ$, and enter \texttt{PAUSED  MTR:0}.
+\end{itemize}
+
+\subsection{Reducing OLED Blind Time (\texttt{13e3553}) \& GitHub Issue \#1}
+\begin{itemize}
+  \item Reduced idle OLED redraw frequency from \texttt{250\,ms} to \texttt{OLED\_IDLE\_MS = 1000U}, cutting \texttt{100\,kHz} I$^2$C blind time by $4\times$ (from $\sim 27\%$ to $\sim 8.5\%$). Confirmed accurate aiming at short distance ($\sim 2\text{ ft}$--$1\text{ m}$).
+  \item Opened \href{https://github.com/yasirFakir/stm32-360-sound-radar/issues/1}{\textbf{GitHub Issue \#1}} cataloging long-distance limitations and occasional $180^\circ$ mirror flips.
+\end{itemize}
+
+\subsection{Lowering Threshold to \texttt{150} + \texorpdfstring{\texttt{\textasciitilde{}207\,Hz}}{207 Hz} Leaky High-Pass Filter (Flashed Locally)}
+To break past the $\sim 2\text{ ft}$ trigger ceiling without fan/DC-drift false triggers:
+\begin{itemize}
+  \item Lowered \texttt{SOUND\_THRESH} from \texttt{220} to \textbf{\texttt{150}}.
+  \item Added a zero-phase-skew leaky high-pass filter (\texttt{g\_hp\_base\_q[ch]}, $\alpha = 1/64$ at $83.3\text{ kHz}$, $f_c \approx \frac{83333}{2\pi \cdot 64} \approx 207\text{ Hz}$) with a \texttt{320}-sample ($\approx 3.84\text{ ms}$) initial settle warmup before arming or recording \texttt{N: p0 p1 p2}. Built and flashed (\texttt{22,200\,B} verified).
+\end{itemize}
+
+% ==============================================================================
+\section{Phase 7: Deep-Dive Engineering Analysis for Security Upgrade}
+% ==============================================================================
+
+\begin{enumerate}
+  \item \textbf{Why Short Range ($\sim 2\text{ ft}$) \& Occasional $180^\circ$ Flips Occurred:}
+    \begin{itemize}
+      \item $1/r$ pressure decay pushes distant speech/claps below fixed \texttt{SOUND\_THRESH = 220} unless MAX4466 trimpots are raised/balanced and low-frequency noise is filtered out.
+      \item Across a \texttt{25\,cm} array, periodic sounds $> 700\text{--}1000\text{ Hz}$ can \textbf{cycle-skip} to the adjacent negative lag peak ($\Delta t_{12}, \Delta t_{13}$ both inverting sign $\rightarrow 180^\circ$ mirror error); un-gated wall reflections and the remaining $\sim 93\text{ ms}$ OLED redraw window also let late echoes trigger.
+    \end{itemize}
+  \item \textbf{Required Hardware Decoupling for Clean $5+\text{m}$ Security Sensitivity:}
+    \begin{itemize}
+      \item Because MAX4466 outputs bias at $\text{VCC}/2$, \texttt{3.3V} ripple leaks directly into \texttt{PA0--PA2}. Full required filter BOM: \textbf{4$\times$ \texttt{0.1\,$\mu$F} (\texttt{104}) ceramic caps} (3 directly across \texttt{VCC}/\texttt{GND} at each mic, 1 at the OLED), \textbf{2$\times$ \texttt{100\,$\mu$F} electrolytic caps} (1 on the \texttt{3.3V} mic rail, 1 across ULN2003 \texttt{5V}/\texttt{GND}), and \textbf{1$\times$ \texttt{10\,$\Omega$} series resistor} forming an RC filter ($\approx 160\text{ Hz}$ cutoff) feeding the mic \texttt{3.3V} bus, paired with star grounding, twisted \texttt{OUT+GND} mic wires, matched MAX4466 gain pots, and soft foam base isolation.
+    \end{itemize}
+  \item \textbf{Reaching $5+\text{m}$ \& Defeating Room Echoes (Software Roadmap):}
+    \begin{itemize}
+      \item \emph{Adaptive SNR threshold (CFAR):} Trigger at $3.5\times\text{--}4\times$ rolling ambient noise floor $N_{\text{floor}}$ (with multi-mic coincidence) instead of a fixed integer.
+      \item \emph{Echo rejection:} Place array $> 50\text{ cm}$ from walls on padded cloth/foam; speed up I$^2$C to \texttt{400\,kHz}; wait for brief pre-trigger quiet before re-arming so only fresh direct attacks trigger; add \textbf{3-pair loop closure} ($|\Delta t_{12} + \Delta t_{23,\text{meas}} - \Delta t_{13}| \le 60\,\mu\text{s}$), \textbf{normalized cross-correlation (NCC)}, and \textbf{onset-envelope lag check}; add 2-hit sector confirmation for security \texttt{ALERT} on \texttt{PB12}.
+    \end{itemize}
+  \item \textbf{Motor Speed Limit:} 28BYJ-48 has an internal $64:1$ gearbox (\texttt{2048} steps/rev). At \texttt{STEP\_DELAY\_MS = 3}, $360^\circ$ takes $\sim 6.14\text{ s}$ ($180^\circ \approx 3.07\text{ s}$). Physical ceiling is $\sim 12\text{--}16\text{ RPM}$ ($\sim 1.8\text{--}2\text{ ms/step}$ with a soft-start ramp); faster snapping requires a NEMA 17 + stepper driver or positional servo.
+  \item \textbf{Distance Estimation Limit:} Across radius $R \approx 14.4\text{ cm}$, spherical wavefront curvature timing is $\Delta t_{\text{curve}} \approx R^2/(2cr) \approx \mathbf{30\,\mu\text{s} / r\text{ (m)}}$. At $5\text{ m}$, curvature is only $\sim 6\,\mu\text{s}$ ($0.5$ samples), buried under jitter/echoes, and raw amplitude cannot separate a soft close sound from a loud distant sound. \emph{Recommended solution:} mount an \textbf{HC-SR04 / VL53L1X / TF-Luna} rangefinder on top of the already-aiming stepper turret (or use dual-node triangulation).
+\end{enumerate}
+
+% ==============================================================================
+\section{Repository \& Milestone Summary}
+% ==============================================================================
+
+\begin{longtable}{@{}p{2.3cm}p{4.2cm}p{9.0cm}@{}}
+\toprule
+\textbf{Ref / Date} & \textbf{Milestone} & \textbf{Outcome / Key Files} \\
+\midrule
+\endhead
+Oct 30--31 & Linux Toolchain & Native ARM GCC + \texttt{stlink} + \texttt{CubeMX} Java fix + \texttt{10K/32K} \texttt{STM32F103C6} LD fix \\
+Dec 12 & Course Peripheral Labs & \texttt{PC13} LED, \texttt{SSD1306} (\texttt{100\,ms} timeout), \texttt{DHT11} (\texttt{TIM2} PSC=71), \texttt{HC-SR04}, \texttt{SG90}$\rightarrow$\texttt{28BYJ-48} \\
+Dec 14 & Acoustic Core Bring-Up & 3$\times$ \texttt{MAX4466} ADC (\texttt{7.5} cycles all ch), \texttt{115200} UART, $360^\circ$ equilateral TDOA + \texttt{atan2\_asm.s} \\
+Dec 15 & Keypad Integration & \texttt{I2C1} remap \texttt{PB8/PB9}, \texttt{SWJ\_NOJTAG}, reversed scan overcoming \texttt{PA12} \texttt{R10} pull-up \\
+\texttt{a11f91e} & GitHub Initial Push & Repo \texttt{stm32-360-sound-radar}, \texttt{README.md}, 7 \texttt{docs/*.md} files, prebuilt \texttt{.hex} \\
+\texttt{6935c4a} & Real-Time \texttt{'A'} Pause & \texttt{10\,ms} gated \texttt{SysTick} \texttt{'A'} scan, interruptible moves, auto-return to Mic 1 ($0^\circ$) \\
+\texttt{13e3553} & OLED Blind-Time Fix & \texttt{OLED\_IDLE\_MS = 1000U} ($4\times$ less blind time) + \textbf{Issue \#1} created \\
+Flashed (Local) & Threshold \texttt{150} + HPF & \texttt{SOUND\_THRESH = 150} + \texttt{\textasciitilde{}207\,Hz} leaky HPF (\texttt{320}-sample settle), \texttt{22,200\,B} verified \\
+\bottomrule
+\end{longtable}
+
+\end{document}

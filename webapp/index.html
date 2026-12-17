@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STM32 360° Sound Radar — Material 3 Expressive</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/components.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top App Bar -->
+    <header class="m3-app-bar">
+      <div class="m3-title-group">
+        <div class="m3-eyebrow">
+          <span id="liveDot" class="status-dot"></span>
+          <span>CSE 331 · Group 4 · Material 3 Expressive</span>
+        </div>
+        <h1 class="m3-headline">STM32 360° Sound Radar</h1>
+        <p class="m3-subtitle">Per-Lag NCC TDOA · Adaptive Ambient Baseline · ARM Thumb-2 atan2</p>
+      </div>
+      <div class="m3-actions">
+        <span id="modeBadge" class="m3-chip">DISCONNECTED</span>
+        <span id="portBadge" class="m3-chip">OFFLINE</span>
+        <button id="darkToggle" class="m3-btn m3-btn-outlined" type="button">DARK / LIGHT</button>
+      </div>
+    </header>
+
+    <!-- Serial & Simulator Toolbar -->
+    <section class="m3-toolbar">
+      <div class="m3-group">
+        <select id="portSelect" class="m3-field" aria-label="Serial Port"></select>
+        <button id="refreshPortsBtn" class="m3-btn m3-btn-outlined" type="button">REFRESH</button>
+        <button id="connectBtn" class="m3-btn m3-btn-filled" type="button">CONNECT</button>
+        <button id="disconnectBtn" class="m3-btn m3-btn-outlined" type="button" disabled>DISCONNECT</button>
+      </div>
+      <div class="m3-group">
+        <button id="demoBtn" class="m3-btn m3-btn-tonal" type="button">START DEMO</button>
+      </div>
+    </section>
+
+    <!-- KPI Row -->
+    <section class="kpi-grid">
+      <div class="m3-kpi hero">
+        <span class="m3-kpi-label">Acoustic Bearing</span>
+        <span id="kpiBearing" class="m3-kpi-value">0°</span>
+        <span id="kpiMotorSub" class="m3-kpi-sub">Motor: 0° | Δ +0°</span>
+      </div>
+      <div class="m3-kpi">
+        <span class="m3-kpi-label">Detected Events</span>
+        <span id="kpiEvents" class="m3-kpi-value">0</span>
+        <span id="kpiDrops" class="m3-kpi-sub">Drops: 0</span>
+      </div>
+      <div class="m3-kpi">
+        <span class="m3-kpi-label">ARM Thumb-2 atan2</span>
+        <span id="kpiCycles" class="m3-kpi-value">-- cyc</span>
+        <span id="kpiSpeedup" class="m3-kpi-sub">ASM vs C benchmark</span>
+      </div>
+      <div class="m3-kpi">
+        <span class="m3-kpi-label">ADC Channel Skew</span>
+        <span id="kpiSkew" class="m3-kpi-value">2 µs</span>
+        <span class="m3-kpi-sub">83.3 kHz / ch · 25 cm array</span>
+      </div>
+    </section>
+
+    <!-- Alert Banner -->
+    <section id="alertBanner" class="m3-alert-banner">
+      <div>
+        <strong>Acoustic Stream Alert: </strong>
+        <span id="alertText">Sustained acoustic stream detected</span>
+      </div>
+      <button id="dismissAlertBtn" class="m3-btn m3-btn-outlined" type="button">DISMISS</button>
+    </section>
+
+    <!-- Main Workspace -->
+    <section class="workspace-grid">
+      <!-- Polar Radar Card -->
+      <div class="m3-card">
+        <div class="m3-card-header">
+          <h2 class="m3-card-title">360° Polar Sound Radar</h2>
+          <span class="m3-card-meta">M1=0° · M3=120° · M2=240°</span>
+        </div>
+        <div class="m3-card-body">
+          <div class="radar-stage">
+            <canvas id="radarCanvas"></canvas>
+            <div class="radar-legend">
+              <span>Needle = Target Bearing</span>
+              <span>Blips = Recent Hits (7.5 s)</span>
+              <span>Circles = MAX4466 Array</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Mic Telemetry + Turret Control -->
+      <div style="display:flex;flex-direction:column;gap:18px;">
+        <div class="m3-card">
+          <div class="m3-card-header">
+            <h2 class="m3-card-title">Microphone &amp; TDOA Telemetry</h2>
+            <span id="learnedThreshBadge" class="m3-chip primary">ADAPTIVE TH: 150</span>
+          </div>
+          <div class="m3-card-body">
+            <div class="mic-list">
+              <div class="mic-tile">
+                <div class="mic-meta">
+                  <span>Mic 1 (PA0 · 0°)</span>
+                  <div class="m3-group">
+                    <span id="mic0Val" class="m3-card-meta">0 (DC 2048)</span>
+                    <span id="mic0Ok" class="m3-chip success">OK</span>
+                  </div>
+                </div>
+                <div class="mic-track"><div id="mic0Thresh" class="mic-thresh"></div><div id="mic0Fill" class="mic-fill"></div></div>
+              </div>
+              <div class="mic-tile">
+                <div class="mic-meta">
+                  <span>Mic 2 (PA1 · 240°)</span>
+                  <div class="m3-group">
+                    <span id="mic1Val" class="m3-card-meta">0 (DC 2048)</span>
+                    <span id="mic1Ok" class="m3-chip success">OK</span>
+                  </div>
+                </div>
+                <div class="mic-track"><div id="mic1Thresh" class="mic-thresh"></div><div id="mic1Fill" class="mic-fill"></div></div>
+              </div>
+              <div class="mic-tile">
+                <div class="mic-meta">
+                  <span>Mic 3 (PA2 · 120°)</span>
+                  <div class="m3-group">
+                    <span id="mic2Val" class="m3-card-meta">0 (DC 2048)</span>
+                    <span id="mic2Ok" class="m3-chip success">OK</span>
+                  </div>
+                </div>
+                <div class="mic-track"><div id="mic2Thresh" class="mic-thresh"></div><div id="mic2Fill" class="mic-fill"></div></div>
+              </div>
+            </div>
+
+            <div class="tdoa-grid">
+              <div class="tdoa-tile"><div class="m3-card-meta">dt12 (µs)</div><div id="tdoaDt12" class="tdoa-val">0</div></div>
+              <div class="tdoa-tile"><div class="m3-card-meta">dt13 (µs)</div><div id="tdoaDt13" class="tdoa-val">0</div></div>
+              <div class="tdoa-tile"><div class="m3-card-meta">dt23 (µs)</div><div id="tdoaDt23" class="tdoa-val">0</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="m3-card">
+          <div class="m3-card-header">
+            <h2 class="m3-card-title">Turret &amp; Firmware Control</h2>
+            <span class="m3-card-meta">USART1 · PA10 RX</span>
+          </div>
+          <div class="m3-card-body">
+            <div class="keypad-grid">
+              <button id="btnKeyA" class="m3-btn m3-btn-filled keypad-btn" type="button" data-cmd="A">
+                <span id="btnKeyAText">START LISTENING (A)</span>
+                <span id="btnKeyASub" class="keypad-sub">Activate 360° radar</span>
+              </button>
+              <button class="m3-btn m3-btn-outlined keypad-btn" type="button" data-cmd="1">
+                <span>AIM MIC 1 (1)</span>
+                <span class="keypad-sub">0° Front</span>
+              </button>
+              <button class="m3-btn m3-btn-outlined keypad-btn" type="button" data-cmd="2">
+                <span>AIM MIC 2 (2)</span>
+                <span class="keypad-sub">240° Rear-Left</span>
+              </button>
+              <button class="m3-btn m3-btn-outlined keypad-btn" type="button" data-cmd="3">
+                <span>AIM MIC 3 (3)</span>
+                <span class="keypad-sub">120° Rear-Right</span>
+              </button>
+              <button id="btnKeyW" class="m3-btn m3-btn-outlined keypad-btn" type="button" data-cmd="W">
+                <span id="btnKeyWText">WAVE DUMP: OFF</span>
+                <span id="btnKeyWSub" class="keypad-sub">Pause first to toggle</span>
+              </button>
+              <button id="btnKeyM" class="m3-btn m3-btn-outlined keypad-btn" type="button" data-cmd="M">
+                <span id="btnKeyMText">MOTOR: OFF</span>
+                <span id="btnKeyMSub" class="keypad-sub">Radar-only mode</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Tabbed Telemetry Console -->
+    <section class="m3-card">
+      <div class="m3-tabs">
+        <div class="m3-tab-pills">
+          <button class="m3-tab-btn active" data-tab="eventsTab" type="button">Telemetry Events</button>
+          <button class="m3-tab-btn" data-tab="serialTab" type="button">Raw Serial Stream</button>
+        </div>
+        <div class="m3-group">
+          <span id="serialCountBadge" class="m3-chip">0 LINES</span>
+          <button id="copyLogsBtn" class="m3-btn m3-btn-outlined" type="button">COPY LOGS</button>
+          <button id="clearLogsBtn" class="m3-btn m3-btn-tonal" type="button">CLEAR LOGS</button>
+        </div>
+      </div>
+
+      <div id="eventsTab" class="tab-panel active">
+        <div class="table-wrap">
+          <table class="m3-table">
+            <thead>
+              <tr>
+                <th>TIME</th><th>TYPE</th><th>BEARING</th><th>Δ STEP</th>
+                <th>DT12 (µs)</th><th>DT13 (µs)</th><th>ASM CYC</th><th>C CYC</th><th>DETAILS</th>
+              </tr>
+            </thead>
+            <tbody id="eventsTbody">
+              <tr><td colspan="9" style="text-align:center;padding:24px;opacity:0.6;">Waiting for telemetry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="serialTab" class="tab-panel">
+        <div id="terminalBox" class="m3-terminal"></div>
+        <form id="txForm" style="display:flex;gap:10px;padding:12px 16px;background:var(--md-sys-color-surface-container-low);">
+          <input id="txInput" class="m3-field" type="text" placeholder="Send UART command (A, 1, 2, 3, W, M, G)..." style="flex:1;" />
+          <button class="m3-btn m3-btn-filled" type="submit">SEND TX</button>
+        </form>
+      </div>
+    </section>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

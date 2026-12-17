@@ -1,0 +1,106 @@
+/* ============================================================================
+ * Material 3 Expressive — Muted Slate-Blue Palette (Light & Dark)
+ * ============================================================================ */
+:root {
+  /* Muted Slate-Blue & Neutral Stone Palette (No Gradients) */
+  --md-sys-color-primary: #3F5975;
+  --md-sys-color-on-primary: #FFFFFF;
+  --md-sys-color-primary-container: #DCE6F2;
+  --md-sys-color-on-primary-container: #15283C;
+
+  --md-sys-color-secondary: #56606D;
+  --md-sys-color-on-secondary: #FFFFFF;
+  --md-sys-color-secondary-container: #E2E6EC;
+  --md-sys-color-on-secondary-container: #1D242C;
+
+  --md-sys-color-tertiary: #45696B;
+  --md-sys-color-on-tertiary: #FFFFFF;
+  --md-sys-color-tertiary-container: #D9E8E9;
+  --md-sys-color-on-tertiary-container: #132C2E;
+
+  --md-sys-color-error: #A8383B;
+  --md-sys-color-on-error: #FFFFFF;
+  --md-sys-color-error-container: #F7DEDE;
+  --md-sys-color-on-error-container: #401012;
+
+  --md-sys-color-warning: #8A611C;
+  --md-sys-color-warning-container: #F4EAD6;
+  --md-sys-color-on-warning-container: #332104;
+
+  /* Neutral Stone Surface Hierarchy */
+  --md-sys-color-background: #F6F7F9;
+  --md-sys-color-on-background: #1A1C1F;
+  --md-sys-color-surface: #F6F7F9;
+  --md-sys-color-on-surface: #1A1C1F;
+  --md-sys-color-on-surface-variant: #525760;
+  --md-sys-color-surface-container-lowest: #FFFFFF;
+  --md-sys-color-surface-container-low: #EFF1F5;
+  --md-sys-color-surface-container: #E8EBF0;
+  --md-sys-color-surface-container-high: #E0E4EA;
+  --md-sys-color-surface-container-highest: #D8DCE4;
+  --md-sys-color-outline: #747982;
+  --md-sys-color-outline-variant: #CDD2DA;
+
+  /* Typography */
+  --md-sys-typescale-brand: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --md-sys-typescale-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Expressive Shape Scale */
+  --md-sys-shape-corner-small: 12px;
+  --md-sys-shape-corner-medium: 16px;
+  --md-sys-shape-corner-large: 24px;
+  --md-sys-shape-corner-extra-large: 28px;
+  --md-sys-shape-corner-full: 9999px;
+
+  /* Expressive Spring Motion */
+  --md-sys-motion-spring-spatial: cubic-bezier(0.38, 1.21, 0.22, 1);
+  --md-sys-motion-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Elevation */
+  --md-sys-elevation-1: 0 1px 3px rgba(26, 28, 31, 0.06), 0 1px 2px rgba(26, 28, 31, 0.04);
+  --md-sys-elevation-2: 0 4px 14px rgba(26, 28, 31, 0.07), 0 2px 4px rgba(26, 28, 31, 0.04);
+  --md-sys-elevation-3: 0 8px 22px rgba(63, 89, 117, 0.12);
+}
+
+.m3-dark {
+  --md-sys-color-primary: #A9C3DF;
+  --md-sys-color-on-primary: #12263A;
+  --md-sys-color-primary-container: #273B52;
+  --md-sys-color-on-primary-container: #DCE6F2;
+
+  --md-sys-color-secondary: #B9C3CF;
+  --md-sys-color-on-secondary: #222931;
+  --md-sys-color-secondary-container: #353D47;
+  --md-sys-color-on-secondary-container: #E2E6EC;
+
+  --md-sys-color-tertiary: #A6C8CA;
+  --md-sys-color-on-tertiary: #152E30;
+  --md-sys-color-tertiary-container: #2C4648;
+  --md-sys-color-on-tertiary-container: #D9E8E9;
+
+  --md-sys-color-error: #F2B8B5;
+  --md-sys-color-on-error: #5A1618;
+  --md-sys-color-error-container: #7D2629;
+  --md-sys-color-on-error-container: #F7DEDE;
+
+  --md-sys-color-warning: #E5C78E;
+  --md-sys-color-warning-container: #473618;
+  --md-sys-color-on-warning-container: #F4EAD6;
+
+  --md-sys-color-background: #121417;
+  --md-sys-color-on-background: #E4E6EA;
+  --md-sys-color-surface: #121417;
+  --md-sys-color-on-surface: #E4E6EA;
+  --md-sys-color-on-surface-variant: #9CA2AC;
+  --md-sys-color-surface-container-lowest: #0C0E11;
+  --md-sys-color-surface-container-low: #181B20;
+  --md-sys-color-surface-container: #1F2329;
+  --md-sys-color-surface-container-high: #282C33;
+  --md-sys-color-surface-container-highest: #31363F;
+  --md-sys-color-outline: #747A84;
+  --md-sys-color-outline-variant: #373C45;
+
+  --md-sys-elevation-1: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --md-sys-elevation-2: 0 6px 18px rgba(0, 0, 0, 0.35);
+  --md-sys-elevation-3: 0 12px 30px rgba(0, 0, 0, 0.45);
+}

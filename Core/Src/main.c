@@ -1,5 +1,4 @@
 #include "main.h"
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,18 +14,20 @@ TIM_HandleTypeDef  htim2;
 UART_HandleTypeDef huart1;
 
 /* ---------- Easy Tuning Parameters ---------- */
-#define SOUND_THRESH       220   /* Raised to ignore room noise; triggers on claps */
+#define SOUND_THRESH       150   /* High-pass filtered trigger threshold           */
 #define SAMPLE_PERIOD_US   12    /* 12 us/frame (~83.3 kHz per microphone)       */
 #define WAVE_LEN           240   /* 240 samples = 2.88 ms waveform window        */
 #define PRE_TRIG_LEN       64    /* Keep 64 samples (768 us) BEFORE trigger      */
+#define NCC_WIN            80    /* 80 samples = 960 us direct-wavefront window  */
 #define MAX_LAG            65    /* +/- 65 * 12 us = +/- 780 us search range     */
 #define VALIDITY_GATE_US   780   /* Max arrival spread across 25 cm array (us)   */
 #define MIN_SPREAD_US      20    /* Reject simultaneous flat noise (< 20 us)     */
 #define STEPS_PER_REV      2048  /* 28BYJ-48 full-step mode (360 degrees)        */
 #define STEP_DELAY_MS      3     /* Smooth, full-torque stepper speed            */
-#define HOLD_MS            900   /* Hold OLED result before listening again      */
+#define HOLD_MS            900   /* Hold OLED result before listening (motor ON)   */
 #define LOCKOUT_MS         350   /* Ignore echoes/motor noise after moving       */
-#define OLED_IDLE_MS       1000U /* Idle OLED noise refresh interval (reduces I2C blind time) */
+#define STAT_IDLE_MS       100U  /* Live Web App mic meter rate (10 Hz)          */
+#define OLED_IDLE_MS       1000U /* Idle OLED noise refresh interval             */
 /* -------------------------------------------- */
 
 /* 4-step full-drive sequence for 28BYJ-48 + ULN2003 (IN1..IN4 = PA4..PA7) */
@@ -40,28 +41,35 @@ static const uint8_t STEP_SEQ[4][4] = {
 static int32_t  g_current_steps = 0;  /* 0..2047 (boot position = 0 deg) */
 static uint8_t  g_step_idx      = 0;
 static int32_t  g_mic_base[3]   = {2048, 2048, 2048};
+static int32_t  g_hp_base_q[3]  = {2048 << 6, 2048 << 6, 2048 << 6}; /* ~207 Hz HPF Q6 */
 static uint8_t  g_mic_ok[3]     = {1, 1, 1};
 static uint32_t g_event_count   = 0;
 static uint32_t g_drop_count    = 0;
 static int32_t  g_last_peak[3]  = {0, 0, 0};
 static uint8_t  g_last_got[3]   = {0, 0, 0};
 static int32_t  g_ch_skew_us    = 2;  /* Measured delay between ch0->ch1 (us) */
-static uint8_t  g_paused        = 1;  /* Start PAUSED until 'A' is pressed */
-static char     g_last_key      = 0;
-static char     g_oled_key      = '-';
+static int32_t  g_gain_q8[3]    = {1280, 256, 256}; /* Q8 per-mic gain (256=1.0x, M1=5.0x) */
+static int32_t  g_noise_floor[3] = {45, 45, 45};    /* Learned ambient noise EMA per mic */
+static int32_t  g_dyn_thresh[3]  = {SOUND_THRESH, SOUND_THRESH, SOUND_THRESH};
+static uint32_t g_last_hit_tick  = 0;               /* Freeze ambient learning during anomalies */
+static uint32_t g_lockout_until_tick = 0;           /* Non-blocking echo lockout (keeps 10 Hz STAT live) */
+static uint8_t  g_paused        = 1;  /* Start PAUSED until 'A' is received */
+static uint8_t  g_oled_ok       = 0;  /* Auto-detected at boot (0 = skip I2C stalls) */
+static uint8_t  g_motor_en      = 0;  /* 0 = Stage 2 radar-only (no motor delay), 1 = Motor ON */
+static uint8_t  g_wave_dump     = 0;  /* 1 = Dump 240x3 g_ring waveforms over UART ('W' toggle) */
+static char     g_oled_cmd      = '-';
 
-/* Low-overhead SysTick ('A') pause monitor (active only in RUNNING state) */
-static volatile uint8_t g_pause_monitor_en = 0;
-static volatile uint8_t g_capturing_wave   = 0;
-static volatile uint8_t g_pause_requested  = 0;
-static uint8_t          g_a_div            = 0;
-static uint8_t          g_a_cnt            = 0;
-static uint8_t          g_a_armed          = 0;
+/* Low-overhead SysTick UART ('A') pause monitor (active only in RUNNING state) */
+static volatile uint8_t  g_pause_monitor_en = 0;
+static volatile uint8_t  g_capturing_wave   = 0;
+static volatile uint8_t  g_pause_requested  = 0;
+static volatile uint32_t g_resume_tick      = 0;
 
-/* Pre-trigger circular ring & unwrapped waveform snapshot */
+/* Pre-trigger circular ring buffer & joint 3-pair correlation arrays */
 static int16_t  g_ring[3][WAVE_LEN];
-static int16_t  g_wave[3][WAVE_LEN];
-static int32_t  g_corr[2 * MAX_LAG + 1];
+static int32_t  g_c12[2 * MAX_LAG + 1];
+static int32_t  g_c13[2 * MAX_LAG + 1];
+static int32_t  g_c23[2 * MAX_LAG + 1];
 
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
@@ -82,17 +90,93 @@ static void uart_print(const char *s)
   HAL_UART_Transmit(&huart1, (uint8_t *)s, (uint16_t)strlen(s), 200);
 }
 
+static int32_t motor_angle_deg(void)
+{
+  return (g_current_steps * 360) / STEPS_PER_REV;
+}
+
+static int32_t max_dyn_thresh(void)
+{
+  int32_t m = g_dyn_thresh[0];
+  if (g_dyn_thresh[1] > m) m = g_dyn_thresh[1];
+  if (g_dyn_thresh[2] > m) m = g_dyn_thresh[2];
+  return m;
+}
+
+static void update_ambient_noise(const int32_t peak[3])
+{
+  /* Freeze ambient learning for 1.5s after a valid HIT so continuous streams
+   * are not absorbed into the background noise floor. */
+  if (g_last_hit_tick != 0U && (HAL_GetTick() - g_last_hit_tick) < 1500U)
+  {
+    return;
+  }
+  for (uint8_t ch = 0; ch < 3; ch++)
+  {
+    g_noise_floor[ch] = ((g_noise_floor[ch] * 7) + peak[ch]) >> 3;
+    int32_t th = (g_noise_floor[ch] * 2) + 80;
+    if (th < SOUND_THRESH) th = SOUND_THRESH;
+    if (th > 900) th = 900;
+    g_dyn_thresh[ch] = th;
+  }
+}
+
+static void uart_send_stat(void)
+{
+  char buf[96];
+  const char *st = (!g_mic_ok[0] || !g_mic_ok[1] || !g_mic_ok[2]) ? "ERR"
+                   : (g_paused ? "PAUSED" : "LISTEN");
+  snprintf(buf, sizeof(buf),
+           "STAT,%s,%ld,%ld,%ld,%ld,%d,%lu,%lu,%u%u%u,%ld,%ld,%ld\r\n",
+           st, (long)motor_angle_deg(),
+           (long)g_last_peak[0], (long)g_last_peak[1], (long)g_last_peak[2],
+           (int)max_dyn_thresh(), (unsigned long)g_event_count, (unsigned long)g_drop_count,
+           (unsigned)g_mic_ok[0], (unsigned)g_mic_ok[1], (unsigned)g_mic_ok[2],
+           (long)g_mic_base[0], (long)g_mic_base[1], (long)g_mic_base[2]);
+  uart_print(buf);
+}
+
+static void uart_flush_rx(void)
+{
+  while (USART1->SR & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE))
+  {
+    (void)USART1->DR;
+  }
+}
+
+static char uart_poll_cmd(void)
+{
+  uint32_t sr = USART1->SR;
+  if (sr & USART_SR_RXNE)
+  {
+    uint32_t dr = USART1->DR;
+    if (sr & USART_SR_FE)
+    {
+      return 0;
+    }
+    char c = (char)(dr & 0xFFU);
+    if (c == 'a') c = 'A';
+    if (c == 'g') c = 'G';
+    if (c == 'm') c = 'M';
+    if (c == 'w') c = 'W';
+    if (c == '1' || c == '2' || c == '3' || c == 'A' || c == 'G' || c == 'M' || c == 'W')
+    {
+      return c;
+    }
+  }
+  else if (sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NE))
+  {
+    (void)USART1->DR;
+  }
+  return 0;
+}
+
 static inline uint16_t adc_read_ch(uint8_t ch)
 {
   ADC1->SQR3 = (uint32_t)ch;
   ADC1->CR2 |= ADC_CR2_SWSTART;
   while (!(ADC1->SR & ADC_SR_EOC)) {}
   return (uint16_t)(ADC1->DR & 0x0FFFU);
-}
-
-static int32_t motor_angle_deg(void)
-{
-  return (g_current_steps * 360) / STEPS_PER_REV;
 }
 
 static void calibrate_mics(void)
@@ -107,9 +191,13 @@ static void calibrate_mics(void)
   for (uint8_t ch = 0; ch < 3; ch++)
   {
     g_mic_base[ch] = (int32_t)(sum[ch] >> 8);
+    g_hp_base_q[ch] = g_mic_base[ch] << 6;
+    g_noise_floor[ch] = 45;
+    g_dyn_thresh[ch] = SOUND_THRESH;
     /* Connected MAX4466 @ 3.3V sits near VCC/2 (~2048). */
     g_mic_ok[ch] = (g_mic_base[ch] >= 900 && g_mic_base[ch] <= 3200) ? 1U : 0U;
   }
+  g_last_hit_tick = 0U;
 
   /* Measure inter-channel skew of sequential single-ADC reads (in us) */
   uint16_t t0 = (uint16_t)TIM2->CNT;
@@ -119,6 +207,35 @@ static void calibrate_mics(void)
   uint16_t t2 = (uint16_t)TIM2->CNT;
   g_ch_skew_us = (int32_t)((uint16_t)(t2 - t0) >> 1);
   (void)t1;
+
+  /* Seed per-mic ambient noise floor (~120 ms) so high-gain Mic 1 does not self-trigger */
+  int32_t idle_pk[3] = {0, 0, 0};
+  uint16_t next_t = (uint16_t)TIM2->CNT;
+  for (uint16_t i = 0; i < 10000U; i++)
+  {
+    while ((int16_t)((uint16_t)TIM2->CNT - next_t) < 0) {}
+    next_t = (uint16_t)(next_t + SAMPLE_PERIOD_US);
+    for (uint8_t ch = 0; ch < 3; ch++)
+    {
+      int32_t r = (int32_t)adc_read_ch(ch);
+      int32_t h = r - (g_hp_base_q[ch] >> 6);
+      g_hp_base_q[ch] += h;
+      if (i >= 400U)
+      {
+        int32_t s = (h * g_gain_q8[ch]) >> 8;
+        int32_t a = (s < 0) ? -s : s;
+        if (a > idle_pk[ch]) idle_pk[ch] = a;
+      }
+    }
+  }
+  for (uint8_t ch = 0; ch < 3; ch++)
+  {
+    g_noise_floor[ch] = idle_pk[ch];
+    int32_t th = (g_noise_floor[ch] * 2) + 80;
+    if (th < SOUND_THRESH) th = SOUND_THRESH;
+    if (th > 900) th = 900;
+    g_dyn_thresh[ch] = th;
+  }
 }
 
 static void stepper_apply(uint8_t idx)
@@ -134,105 +251,25 @@ static void stepper_release(void)
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_RESET);
 }
 
-/* Optimized 1-row keypad scan for Row 1 only ('1', '2', '3', 'A')
- * Columns driven as Outputs (overrides Blue Pill's R10 pull-up on PA12!):
- *   Cols (Outputs):    PB3 ('1'), PA15 ('2'), PA12 ('3'), PA11 ('A')
- *   Row 1 (Pull-Down): PB7 */
-static char keypad_scan_raw(void)
-{
-  static GPIO_TypeDef * const colPorts[4] = {GPIOB, GPIOA, GPIOA, GPIOA};
-  static const uint16_t       colPins[4]  = {GPIO_PIN_3, GPIO_PIN_15, GPIO_PIN_12, GPIO_PIN_11};
-  static const char           row1Keys[4] = {'1', '2', '3', 'A'};
-
-  for (uint8_t c = 0; c < 4; c++)
-  {
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15 | GPIO_PIN_12 | GPIO_PIN_11, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(colPorts[c], colPins[c], GPIO_PIN_SET);
-    for (volatile uint16_t d = 0; d < 400; d++) { __asm__("nop"); } /* ~30 us settle */
-
-    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7) == GPIO_PIN_SET)
-    {
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15 | GPIO_PIN_12 | GPIO_PIN_11, GPIO_PIN_RESET);
-      return row1Keys[c];
-    }
-  }
-
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15 | GPIO_PIN_12 | GPIO_PIN_11, GPIO_PIN_RESET);
-  return 0;
-}
-
-/* Edge-triggered key read (fires strictly ONCE per press, never repeats while held) */
-static char getPressedKey_edge(void)
-{
-  char k = keypad_scan_raw();
-  if (k == 0)
-  {
-    g_last_key = 0;
-    return 0;
-  }
-  if (k == g_last_key)
-  {
-    return 0;
-  }
-  HAL_Delay(30);
-  if (keypad_scan_raw() != k) return 0;
-
-  g_last_key = k;
-  return k;
-}
-
-/* Called every 1 ms from SysTick_Handler. Only scans column 'A' (PA11->PB7)
- * once per 10 ms while RUNNING and outside the 2.1 ms triggered ADC burst. */
-void keypad_systick_1ms(void)
+/* Called every 1 ms from SysTick_Handler. Polls USART1 RX (PA10) for 'A'
+ * while RUNNING and outside the 2.1 ms triggered ADC burst. */
+void uart_systick_1ms(void)
 {
   if (!g_pause_monitor_en || g_capturing_wave || g_pause_requested)
   {
     return;
   }
 
-  if (++g_a_div < 10U)
+  /* Ignore post-resume settle window (350 ms) */
+  if ((HAL_GetTick() - g_resume_tick) < 350U)
   {
-    return;
-  }
-  g_a_div = 0;
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_SET);
-  for (volatile uint16_t d = 0; d < 200; d++) { __asm__("nop"); } /* ~6-8 us settle */
-  GPIO_PinState state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_RESET);
-
-  if (!g_a_armed)
-  {
-    /* Wait for start press of 'A' to be released before arming pause */
-    if (state == GPIO_PIN_RESET)
-    {
-      if (++g_a_cnt >= 2U)
-      {
-        g_a_armed = 1U;
-        g_a_cnt = 0;
-      }
-    }
-    else
-    {
-      g_a_cnt = 0;
-    }
+    (void)uart_poll_cmd();
     return;
   }
 
-  if (state == GPIO_PIN_SET)
+  if (uart_poll_cmd() == 'A')
   {
-    if (++g_a_cnt >= 2U) /* Debounced >= 20 ms */
-    {
-      g_pause_requested = 1U;
-      g_a_cnt = 0;
-    }
-  }
-  else
-  {
-    g_a_cnt = 0;
+    g_pause_requested = 1U;
   }
 }
 
@@ -264,6 +301,12 @@ static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
   if (diff >  (STEPS_PER_REV / 2)) diff -= STEPS_PER_REV;
   if (diff < -(STEPS_PER_REV / 2)) diff += STEPS_PER_REV;
 
+  if (!g_motor_en)
+  {
+    g_current_steps = target_steps;
+    return (diff * 360) / STEPS_PER_REV;
+  }
+
   /* Physical CW/CCW direction: +diff moves CW (toward Mic 3 at 120 deg) */
   int8_t dir = (diff >= 0) ? 1 : -1;
   int32_t count = (diff >= 0) ? diff : -diff;
@@ -290,6 +333,7 @@ static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
 
 static void oled_show_boot(const char *msg)
 {
+  if (!g_oled_ok) return;
   SSD1306_Fill(SSD1306_COLOR_BLACK);
   SSD1306_GotoXY(0, 0);
   SSD1306_Puts("ACOUSTIC WAVE", &Font_7x10, SSD1306_COLOR_WHITE);
@@ -304,6 +348,7 @@ static void oled_show_boot(const char *msg)
 
 static void oled_show_ready(void)
 {
+  if (!g_oled_ok) return;
   char line[24];
   SSD1306_Fill(SSD1306_COLOR_BLACK);
 
@@ -337,7 +382,7 @@ static void oled_show_ready(void)
     SSD1306_GotoXY(0, 16);
     SSD1306_Puts("1:M1 2:M2 3:M3", &Font_7x10, SSD1306_COLOR_WHITE);
 
-    snprintf(line, sizeof(line), "LAST KEY: %c", g_oled_key);
+    snprintf(line, sizeof(line), "LAST CMD: %c", g_oled_cmd);
     SSD1306_GotoXY(0, 32);
     SSD1306_Puts(line, &Font_7x10, SSD1306_COLOR_WHITE);
 
@@ -346,7 +391,7 @@ static void oled_show_ready(void)
   }
   else
   {
-    snprintf(line, sizeof(line), "MTR:%ld TH:%d", (long)motor_angle_deg(), SOUND_THRESH);
+    snprintf(line, sizeof(line), "MTR:%ld TH:%d", (long)motor_angle_deg(), (int)max_dyn_thresh());
     SSD1306_GotoXY(0, 0);
     SSD1306_Puts(line, &Font_7x10, SSD1306_COLOR_WHITE);
 
@@ -369,6 +414,7 @@ static void oled_show_event(int32_t angle_deg, int32_t chg_deg,
                             int32_t dt12, int32_t dt13,
                             uint32_t asm_cyc, uint32_t c_cyc)
 {
+  if (!g_oled_ok) return;
   char line[24];
   SSD1306_Fill(SSD1306_COLOR_BLACK);
 
@@ -391,57 +437,208 @@ static void oled_show_event(int32_t angle_deg, int32_t chg_deg,
   SSD1306_UpdateScreen();
 }
 
-/* Cross-correlate reference waveform a[] against b[] across lags [-MAX_LAG..+MAX_LAG].
- * Positive lag means b[] arrived AFTER a[] (i.e. dt = t_b - t_a > 0).
- * Uses parabolic sub-sample interpolation for ~1-2 us effective resolution. */
-static int32_t xcorr_lag_us(const int16_t *a, const int16_t *b, int32_t *out_peak)
+static inline int16_t apply_sw_gain(int32_t s, uint8_t ch)
 {
-  int32_t best_k = 0;
-  int32_t best_v = -2147483647;
+  int32_t v = (s * g_gain_q8[ch]) >> 8;
+  if (v >  2047) v =  2047;
+  if (v < -2047) v = -2047;
+  return (int16_t)v;
+}
+
+/* Auto-balance per-mic Q8 software gains using a steady center tone (~1.2 s) */
+static void calibrate_mic_gains(void)
+{
+  uint32_t abs_sum[3] = {0, 0, 0};
+  const uint16_t N = 15000U;
+  uint16_t next_t = (uint16_t)TIM2->CNT;
+
+  uart_print("GAIN_CAL: Play steady tone above center...\r\n");
+  for (uint16_t i = 0; i < N; i++)
+  {
+    while ((int16_t)((uint16_t)TIM2->CNT - next_t) < 0) {}
+    next_t = (uint16_t)(next_t + 60U);
+
+    for (uint8_t ch = 0; ch < 3; ch++)
+    {
+      int32_t r = (int32_t)adc_read_ch(ch);
+      int32_t s = r - (g_hp_base_q[ch] >> 6);
+      g_hp_base_q[ch] += s;
+      if (i >= 400U)
+      {
+        abs_sum[ch] += (uint32_t)((s < 0) ? -s : s);
+      }
+    }
+  }
+
+  uint32_t max_sum = abs_sum[0];
+  if (abs_sum[1] > max_sum) max_sum = abs_sum[1];
+  if (abs_sum[2] > max_sum) max_sum = abs_sum[2];
+
+  if (max_sum > 0U)
+  {
+    for (uint8_t ch = 0; ch < 3; ch++)
+    {
+      if (abs_sum[ch] > 0U)
+      {
+        int32_t g = (int32_t)((max_sum * 256ULL) / abs_sum[ch]);
+        if (g < 256)  g = 256;
+        if (g > 2048) g = 2048; /* Cap at 8.0x to limit quantization noise */
+        g_gain_q8[ch] = g;
+      }
+    }
+  }
+
+  char buf[64];
+  snprintf(buf, sizeof(buf), "GAIN_Q8,%ld,%ld,%ld\r\n",
+           (long)g_gain_q8[0], (long)g_gain_q8[1], (long)g_gain_q8[2]);
+  uart_print(buf);
+}
+
+static uint32_t isqrt64(uint64_t x)
+{
+  uint64_t res = 0;
+  uint64_t bit = 1ULL << 62;
+  while (bit > x) bit >>= 2;
+  while (bit != 0)
+  {
+    if (x >= res + bit)
+    {
+      x -= res + bit;
+      res = (res >> 1) + bit;
+    }
+    else
+    {
+      res >>= 1;
+    }
+    bit >>= 2;
+  }
+  return (uint32_t)res;
+}
+
+/* Compute per-lag Normalized Cross-Correlation in [-1000..+1000] over NCC_WIN samples */
+static void compute_pair_ncc(const int16_t *a, const int16_t *b, int32_t *out_q10)
+{
   const int32_t start = MAX_LAG;
-  const int32_t end   = WAVE_LEN - MAX_LAG;
+  const int32_t end   = MAX_LAG + NCC_WIN;
+  uint64_t ea = 0;
+  for (int32_t i = start; i < end; i++)
+  {
+    int32_t va = a[i];
+    ea += (uint64_t)((int64_t)va * va);
+  }
+  uint32_t sqrt_ea = isqrt64(ea);
+  if (sqrt_ea == 0U)
+  {
+    for (int32_t k = 0; k <= 2 * MAX_LAG; k++) out_q10[k] = 0;
+    return;
+  }
+
+  uint64_t eb = 0;
+  for (int32_t i = start; i < end; i++)
+  {
+    int32_t vb = b[i - MAX_LAG];
+    eb += (uint64_t)((int64_t)vb * vb);
+  }
 
   for (int32_t k = -MAX_LAG; k <= MAX_LAG; k++)
   {
-    int32_t sum = 0;
+    int32_t dot = 0;
     for (int32_t i = start; i < end; i++)
     {
-      sum += (int32_t)a[i] * (int32_t)b[i + k];
+      dot += (int32_t)a[i] * (int32_t)b[i + k];
     }
-    g_corr[k + MAX_LAG] = sum;
-    if (sum > best_v)
+    uint64_t denom = (uint64_t)sqrt_ea * (uint64_t)isqrt64(eb);
+    out_q10[k + MAX_LAG] = (denom > 0ULL) ? (int32_t)(((int64_t)dot * 1000LL) / (int64_t)denom) : 0;
+
+    if (k < MAX_LAG)
     {
-      best_v = sum;
-      best_k = k;
+      int32_t old_v = b[start + k];
+      int32_t new_v = b[end + k];
+      eb = eb - (uint64_t)((int64_t)old_v * old_v) + (uint64_t)((int64_t)new_v * new_v);
     }
   }
+}
 
-  *out_peak = best_v;
-
-  /* Sub-sample parabolic interpolation around peak */
-  float delta = 0.0f;
+static int32_t parabolic_lag_us(int32_t best_k, int32_t yl, int32_t yc, int32_t yr)
+{
+  int32_t delta_us = 0;
   if (best_k > -MAX_LAG && best_k < MAX_LAG)
   {
-    float yl = (float)g_corr[best_k - 1 + MAX_LAG];
-    float yc = (float)g_corr[best_k     + MAX_LAG];
-    float yr = (float)g_corr[best_k + 1 + MAX_LAG];
-    float denom = 2.0f * (yl - 2.0f * yc + yr);
-    if (denom < -1.0f || denom > 1.0f)
+    int64_t denom = 2LL * ((int64_t)yl - 2LL * (int64_t)yc + (int64_t)yr);
+    if (denom < -1 || denom > 1)
     {
-      delta = (yl - yr) / denom;
-      if (delta >  0.5f) delta =  0.5f;
-      if (delta < -0.5f) delta = -0.5f;
+      int64_t num = ((int64_t)yl - (int64_t)yr) * (int64_t)SAMPLE_PERIOD_US;
+      delta_us = (int32_t)(num / denom);
+      int32_t half_p = SAMPLE_PERIOD_US / 2;
+      if (delta_us >  half_p) delta_us =  half_p;
+      if (delta_us < -half_p) delta_us = -half_p;
     }
   }
+  return (best_k * SAMPLE_PERIOD_US) + delta_us;
+}
 
-  return (int32_t)(((float)best_k + delta) * (float)SAMPLE_PERIOD_US);
+static void reverse_i16(int16_t *arr, uint16_t l, uint16_t r)
+{
+  while (l < r)
+  {
+    int16_t tmp = arr[l];
+    arr[l] = arr[r];
+    arr[r] = tmp;
+    l++;
+    r--;
+  }
+}
+
+/* Pure-integer C atan2 (0..359 deg) used for ASM-vs-C cycle benchmark without libm */
+static int32_t atan2_deg_c(int32_t y, int32_t x)
+{
+  if (x == 0 && y == 0) return 0;
+  int32_t ax = (x < 0) ? -x : x;
+  int32_t ay = (y < 0) ? -y : y;
+  int32_t deg;
+  if (ax >= ay)
+  {
+    int32_t r = (ay << 10) / ax; /* Q10 in [0..1024] */
+    deg = (45 * r + ((11 * r * (1024 - r)) >> 10)) >> 10;
+  }
+  else
+  {
+    int32_t r = (ax << 10) / ay;
+    deg = 90 - ((45 * r + ((11 * r * (1024 - r)) >> 10)) >> 10);
+  }
+  if (x < 0 && y >= 0) deg = 180 - deg;
+  else if (x < 0 && y < 0) deg = 180 + deg;
+  else if (x >= 0 && y < 0) deg = 360 - deg;
+  if (deg >= 360) deg -= 360;
+  return deg;
+}
+
+static void uart_dump_wave(uint8_t hit, int32_t dt12, int32_t dt13,
+                           int32_t n12, int32_t n13, int32_t n23)
+{
+  char buf[96];
+  snprintf(buf, sizeof(buf),
+           "WAVE_BEGIN,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+           (unsigned)hit, (long)dt12, (long)dt13,
+           (long)n12, (long)n13, (long)n23,
+           (long)g_last_peak[0], (long)g_last_peak[1], (long)g_last_peak[2],
+           (long)g_ch_skew_us);
+  uart_print(buf);
+  for (uint16_t i = 0; i < WAVE_LEN; i++)
+  {
+    snprintf(buf, sizeof(buf), "W,%d,%d,%d\r\n",
+             (int)g_ring[0][i], (int)g_ring[1][i], (int)g_ring[2][i]);
+    uart_print(buf);
+  }
+  uart_print("WAVE_END\r\n");
 }
 
 /* Capture synchronized 3-mic waveform using pre-trigger ring buffer + cross-correlation */
 static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
 {
+  static uint8_t s_need_warmup = 1;
   uint16_t idx = 0;
-  uint16_t warmup = 0;
+  uint16_t warmup = s_need_warmup ? 0U : 320U;
   uint8_t  triggered = 0;
   uint16_t post_count = 0;
   int32_t  peak[3] = {0, 0, 0};
@@ -454,9 +651,18 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
     while ((int16_t)((uint16_t)TIM2->CNT - next_t) < 0) {}
     next_t = (uint16_t)(next_t + SAMPLE_PERIOD_US);
 
-    int16_t s0 = (int16_t)((int32_t)adc_read_ch(0) - g_mic_base[0]);
-    int16_t s1 = (int16_t)((int32_t)adc_read_ch(1) - g_mic_base[1]);
-    int16_t s2 = (int16_t)((int32_t)adc_read_ch(2) - g_mic_base[2]);
+    int32_t r0 = (int32_t)adc_read_ch(0);
+    int32_t r1 = (int32_t)adc_read_ch(1);
+    int32_t r2 = (int32_t)adc_read_ch(2);
+
+    /* Leaky DC/hum high-pass (~207 Hz @ 83.3 kHz) + Q8 per-mic software gain */
+    int32_t h0 = r0 - (g_hp_base_q[0] >> 6); g_hp_base_q[0] += h0;
+    int32_t h1 = r1 - (g_hp_base_q[1] >> 6); g_hp_base_q[1] += h1;
+    int32_t h2 = r2 - (g_hp_base_q[2] >> 6); g_hp_base_q[2] += h2;
+
+    int16_t s0 = apply_sw_gain(h0, 0);
+    int16_t s1 = apply_sw_gain(h1, 1);
+    int16_t s2 = apply_sw_gain(h2, 2);
 
     g_ring[0][idx] = s0;
     g_ring[1][idx] = s1;
@@ -479,25 +685,34 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
         g_capturing_wave = 0;
         return 0;
       }
-      if (warmup < PRE_TRIG_LEN)
+      if (warmup < 320U)
       {
         warmup++;
+        if (warmup == 320U)
+        {
+          /* Discard initial HPF settle once */
+          s_need_warmup = 0;
+          peak[0] = 0; peak[1] = 0; peak[2] = 0;
+        }
       }
-      else if (a0 >= SOUND_THRESH || a1 >= SOUND_THRESH || a2 >= SOUND_THRESH)
+      else if ((g_lockout_until_tick == 0U || (int32_t)(HAL_GetTick() - g_lockout_until_tick) >= 0) &&
+               (a0 >= g_dyn_thresh[0] || a1 >= g_dyn_thresh[1] || a2 >= g_dyn_thresh[2]))
       {
+        g_lockout_until_tick = 0U;
         triggered = 1;
         g_capturing_wave = 1;
         post_count = 0;
-        g_last_got[0] = (a0 >= SOUND_THRESH) ? 1 : 0;
-        g_last_got[1] = (a1 >= SOUND_THRESH) ? 1 : 0;
-        g_last_got[2] = (a2 >= SOUND_THRESH) ? 1 : 0;
+        g_last_got[0] = (a0 >= g_dyn_thresh[0]) ? 1 : 0;
+        g_last_got[1] = (a1 >= g_dyn_thresh[1]) ? 1 : 0;
+        g_last_got[2] = (a2 >= g_dyn_thresh[2]) ? 1 : 0;
       }
-      else if ((HAL_GetTick() - poll_start) >= OLED_IDLE_MS)
+      else if ((HAL_GetTick() - poll_start) >= STAT_IDLE_MS)
       {
-        /* Quiet window elapsed: update live noise readout on OLED */
+        /* 10 Hz live noise readout + adaptive ambient noise learning */
         g_last_peak[0] = peak[0];
         g_last_peak[1] = peak[1];
         g_last_peak[2] = peak[2];
+        update_ambient_noise(peak);
         return 0;
       }
     }
@@ -517,41 +732,99 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
     return 0;
   }
 
-  /* Save peak amplitudes for live OLED display */
+  /* Save peak amplitudes for live Web App / OLED display */
   g_last_peak[0] = peak[0];
   g_last_peak[1] = peak[1];
   g_last_peak[2] = peak[2];
 
-  /* Unwrap circular ring buffer into chronological g_wave[] and remove DC mean */
+  /* Unwrap circular ring buffer in-place into chronological order and remove DC mean */
   for (uint8_t ch = 0; ch < 3; ch++)
   {
+    if (idx > 0U && idx < WAVE_LEN)
+    {
+      reverse_i16(g_ring[ch], 0U, (uint16_t)(idx - 1U));
+      reverse_i16(g_ring[ch], idx, (uint16_t)(WAVE_LEN - 1U));
+      reverse_i16(g_ring[ch], 0U, (uint16_t)(WAVE_LEN - 1U));
+    }
     int32_t mean = 0;
     for (uint16_t i = 0; i < WAVE_LEN; i++)
     {
-      uint16_t ri = (uint16_t)(idx + i);
-      if (ri >= WAVE_LEN) ri -= WAVE_LEN;
-      int16_t v = g_ring[ch][ri];
-      g_wave[ch][i] = v;
-      mean += v;
+      mean += g_ring[ch][i];
     }
     mean /= WAVE_LEN;
     for (uint16_t i = 0; i < WAVE_LEN; i++)
     {
-      g_wave[ch][i] = (int16_t)(g_wave[ch][i] - mean);
+      g_ring[ch][i] = (int16_t)(g_ring[ch][i] - mean);
     }
   }
 
-  /* Compute true waveform cross-correlation lags */
-  int32_t p12 = 0, p13 = 0;
-  int32_t dt12 = xcorr_lag_us(g_wave[0], g_wave[1], &p12);
-  int32_t dt13 = xcorr_lag_us(g_wave[0], g_wave[2], &p13);
+  /* Precompute 3-pair per-lag Normalized Cross-Correlations ([-1000..+1000]) */
+  compute_pair_ncc(g_ring[0], g_ring[1], g_c12);
+  compute_pair_ncc(g_ring[0], g_ring[2], g_c13);
+  compute_pair_ncc(g_ring[1], g_ring[2], g_c23);
   if (g_pause_requested) return 0;
+
+  /* Joint 3-pair triangle search: maximize sum(ncc12[k12] + ncc13[k13] + ncc23[k13 - k12])
+   * Per-lag normalization removes energy bias from late room/desk reflections. */
+  int32_t best_k12 = 0, best_k13 = 0;
+  int32_t best_score = -2147483647;
+  for (int32_t k12 = -MAX_LAG; k12 <= MAX_LAG; k12 += 3)
+  {
+    int32_t s12 = g_c12[k12 + MAX_LAG];
+    for (int32_t k13 = -MAX_LAG; k13 <= MAX_LAG; k13 += 3)
+    {
+      int32_t k23 = k13 - k12;
+      if (k23 < -MAX_LAG || k23 > MAX_LAG) continue;
+      int32_t sc = s12 + g_c13[k13 + MAX_LAG] + g_c23[k23 + MAX_LAG];
+      if (sc > best_score)
+      {
+        best_score = sc;
+        best_k12 = k12;
+        best_k13 = k13;
+      }
+    }
+  }
+
+  /* Fine local search (+/- 3 samples around coarse triangle winner) */
+  int32_t c12 = best_k12, c13 = best_k13;
+  best_score = -2147483647;
+  for (int32_t k12 = c12 - 3; k12 <= c12 + 3; k12++)
+  {
+    if (k12 < -MAX_LAG || k12 > MAX_LAG) continue;
+    int32_t s12 = g_c12[k12 + MAX_LAG];
+    for (int32_t k13 = c13 - 3; k13 <= c13 + 3; k13++)
+    {
+      if (k13 < -MAX_LAG || k13 > MAX_LAG) continue;
+      int32_t k23 = k13 - k12;
+      if (k23 < -MAX_LAG || k23 > MAX_LAG) continue;
+      int32_t sc = s12 + g_c13[k13 + MAX_LAG] + g_c23[k23 + MAX_LAG];
+      if (sc > best_score)
+      {
+        best_score = sc;
+        best_k12 = k12;
+        best_k13 = k13;
+      }
+    }
+  }
+
+  int32_t best_k23 = best_k13 - best_k12;
+  int32_t n12 = g_c12[best_k12 + MAX_LAG] / 10;
+  int32_t n13 = g_c13[best_k13 + MAX_LAG] / 10;
+  int32_t n23 = g_c23[best_k23 + MAX_LAG] / 10;
+
+  int32_t dt12 = parabolic_lag_us(best_k12,
+                                  (best_k12 > -MAX_LAG) ? g_c12[best_k12 - 1 + MAX_LAG] : g_c12[best_k12 + MAX_LAG],
+                                  g_c12[best_k12 + MAX_LAG],
+                                  (best_k12 <  MAX_LAG) ? g_c12[best_k12 + 1 + MAX_LAG] : g_c12[best_k12 + MAX_LAG]);
+  int32_t dt13 = parabolic_lag_us(best_k13,
+                                  (best_k13 > -MAX_LAG) ? g_c13[best_k13 - 1 + MAX_LAG] : g_c13[best_k13 + MAX_LAG],
+                                  g_c13[best_k13 + MAX_LAG],
+                                  (best_k13 <  MAX_LAG) ? g_c13[best_k13 + 1 + MAX_LAG] : g_c13[best_k13 + MAX_LAG]);
 
   /* Compensate for sequential single-ADC read skew (ch0 -> ch1 -> ch2) */
   dt12 += g_ch_skew_us;
   dt13 += (2 * g_ch_skew_us);
 
-  /* Check physical TDOA validity & positive waveform correlation */
   int32_t dt23 = dt13 - dt12;
   int32_t ad12 = (dt12 < 0) ? -dt12 : dt12;
   int32_t ad13 = (dt13 < 0) ? -dt13 : dt13;
@@ -560,17 +833,26 @@ static uint8_t capture_sound_wave(int32_t *out_dt12, int32_t *out_dt13)
   if (ad13 > max_dt) max_dt = ad13;
   if (ad23 > max_dt) max_dt = ad23;
 
-  /* Require real wave correlation & physically possible delay */
-  if (p12 <= 0 || p13 <= 0 || max_dt < MIN_SPREAD_US || max_dt > VALIDITY_GATE_US)
+  /* Require strong normalized correlation across all 3 pairs & physical spread */
+  if (n12 < 35 || n13 < 35 || n23 < 25 ||
+      max_dt < MIN_SPREAD_US || max_dt > VALIDITY_GATE_US)
   {
-    char dbg[64];
+    char dbg[72];
     g_drop_count++;
-    snprintf(dbg, sizeof(dbg), "DROP,d12=%ld,d13=%ld,p=%ld/%ld\r\n",
-             (long)dt12, (long)dt13, (long)p12, (long)p13);
+    snprintf(dbg, sizeof(dbg), "DROP,d12=%ld,d13=%ld,n=%ld/%ld/%ld\r\n",
+             (long)dt12, (long)dt13, (long)n12, (long)n13, (long)n23);
     uart_print(dbg);
+    if (g_wave_dump)
+    {
+      uart_dump_wave(0U, dt12, dt13, n12, n13, n23);
+    }
     return 0;
   }
 
+  if (g_wave_dump)
+  {
+    uart_dump_wave(1U, dt12, dt13, n12, n13, n23);
+  }
   g_last_got[0] = 1; g_last_got[1] = 1; g_last_got[2] = 1;
   *out_dt12 = dt12;
   *out_dt13 = dt13;
@@ -583,8 +865,7 @@ static void enter_paused_state(void)
   g_capturing_wave = 0;
   g_pause_requested = 0;
   g_paused = 1;
-  g_oled_key = 'A';
-  g_last_key = 'A'; /* Wait for release before accepting next key in PAUSED state */
+  g_oled_cmd = 'A';
 
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); /* LED off */
   uart_print("KEY,A\r\nKEY,PAUSED\r\n");
@@ -599,7 +880,9 @@ static void enter_paused_state(void)
     stepper_release();
   }
 
+  uart_flush_rx();
   uart_print("MTR_POS,0\r\n");
+  uart_send_stat();
   oled_show_ready();
 }
 
@@ -612,6 +895,36 @@ int main(void)
   dwt_init();
 
   MX_GPIO_Init();
+#ifdef MOTOR_TEST
+  MX_USART1_UART_Init();
+  uart_print("\r\n=== MOTOR TEST READY (PA4..PA7) ===\r\n");
+  while (1)
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+    uart_print("MOTOR: CW 360\r\n");
+    for (int32_t i = 0; i < STEPS_PER_REV; i++)
+    {
+      g_step_idx = (uint8_t)((g_step_idx + 1U) & 3U);
+      stepper_apply(g_step_idx);
+      HAL_Delay(STEP_DELAY_MS);
+    }
+    stepper_release();
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+    HAL_Delay(400);
+
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+    uart_print("MOTOR: CCW 360\r\n");
+    for (int32_t i = 0; i < STEPS_PER_REV; i++)
+    {
+      g_step_idx = (uint8_t)((g_step_idx + 3U) & 3U);
+      stepper_apply(g_step_idx);
+      HAL_Delay(STEP_DELAY_MS);
+    }
+    stepper_release();
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+    HAL_Delay(400);
+  }
+#endif
   MX_I2C1_Init();
   MX_TIM2_Init();
   MX_ADC1_Init();
@@ -620,17 +933,160 @@ int main(void)
   HAL_TIM_Base_Start(&htim2);
   HAL_ADCEx_Calibration_Start(&hadc1);
 
+#ifdef MIC_TEST
+  uint8_t oled_ok = (HAL_I2C_IsDeviceReady(&hi2c1, 0x78U, 1U, 20U) == HAL_OK) ? 1U : 0U;
+  if (oled_ok)
+  {
+    HAL_Delay(50);
+    SSD1306_Init();
+  }
+  uint32_t mic_hits = 0;
+  uart_print("\r\n=== STAGE 1: MIC DIAGNOSTIC + SW GAIN (Send 'G' to auto-balance) ===\r\n");
+  uart_print("Pins: M1=PA0, M2=PA1, M3=PA2 | Target DC ~2048 | Clap PK >= 150\r\n");
+
+  while (1)
+  {
+    if (uart_poll_cmd() == 'G')
+    {
+      calibrate_mic_gains();
+    }
+
+    uint32_t sum[3] = {0, 0, 0};
+    int32_t  vmin[3] = {4095, 4095, 4095};
+    int32_t  vmax[3] = {0, 0, 0};
+    const uint16_t N = 2000U; /* ~40 ms capture window */
+    uint16_t next_t = (uint16_t)TIM2->CNT;
+
+    for (uint16_t i = 0; i < N; i++)
+    {
+      while ((int16_t)((uint16_t)TIM2->CNT - next_t) < 0) {}
+      next_t = (uint16_t)(next_t + 20U); /* 50 kHz per mic */
+
+      for (uint8_t ch = 0; ch < 3; ch++)
+      {
+        int32_t v = (int32_t)adc_read_ch(ch);
+        sum[ch] += (uint32_t)v;
+        if (v < vmin[ch]) vmin[ch] = v;
+        if (v > vmax[ch]) vmax[ch] = v;
+      }
+    }
+
+    int32_t dc[3], raw_pk[3], pk[3], pp[3];
+    uint8_t ok[3];
+    for (uint8_t ch = 0; ch < 3; ch++)
+    {
+      dc[ch] = (int32_t)(sum[ch] / N);
+      int32_t raw_pp = vmax[ch] - vmin[ch];
+      int32_t hi = vmax[ch] - dc[ch];
+      int32_t lo = dc[ch] - vmin[ch];
+      raw_pk[ch] = (hi > lo) ? hi : lo;
+      pk[ch] = (raw_pk[ch] * g_gain_q8[ch]) >> 8;
+      pp[ch] = (raw_pp * g_gain_q8[ch]) >> 8;
+      if (pk[ch] > 2047) pk[ch] = 2047;
+      ok[ch] = (dc[ch] >= 900 && dc[ch] <= 3200) ? 1U : 0U;
+    }
+
+    /* Compute 3-mic sensitivity balance % after SW gain (min_pp / max_pp * 100) */
+    int32_t min_pp = pp[0], max_pp = pp[0];
+    if (pp[1] < min_pp) min_pp = pp[1];
+    if (pp[2] < min_pp) min_pp = pp[2];
+    if (pp[1] > max_pp) max_pp = pp[1];
+    if (pp[2] > max_pp) max_pp = pp[2];
+    int32_t bal_pct = (max_pp > 0) ? ((min_pp * 100) / max_pp) : 100;
+
+    /* LED ON & increment hit counter if any mic exceeds trigger threshold 150 */
+    if (pk[0] >= SOUND_THRESH || pk[1] >= SOUND_THRESH || pk[2] >= SOUND_THRESH)
+    {
+      mic_hits++;
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+    }
+    else
+    {
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+    }
+
+    const char *st = (ok[0] && ok[1] && ok[2]) ? "LISTEN" : "ERR";
+    snprintf(uart_buf, sizeof(uart_buf),
+             "STAT,%s,0,%ld,%ld,%ld,%d,%lu,0,%u%u%u,%ld,%ld,%ld\r\n",
+             st, (long)pk[0], (long)pk[1], (long)pk[2],
+             SOUND_THRESH, (unsigned long)mic_hits,
+             (unsigned)ok[0], (unsigned)ok[1], (unsigned)ok[2],
+             (long)dc[0], (long)dc[1], (long)dc[2]);
+    uart_print(uart_buf);
+
+    snprintf(uart_buf, sizeof(uart_buf),
+             "SW_PK[%ld,%ld,%ld] RAW_PK[%ld,%ld,%ld] G[%ld,%ld,%ld] BAL:%ld%%\r\n",
+             (long)pk[0], (long)pk[1], (long)pk[2],
+             (long)raw_pk[0], (long)raw_pk[1], (long)raw_pk[2],
+             (long)g_gain_q8[0], (long)g_gain_q8[1], (long)g_gain_q8[2],
+             (long)bal_pct);
+    uart_print(uart_buf);
+
+    if (oled_ok)
+    {
+      char line[24];
+      SSD1306_Fill(SSD1306_COLOR_BLACK);
+      SSD1306_GotoXY(0, 0);
+      SSD1306_Puts("STAGE 1: MIC TEST", &Font_7x10, SSD1306_COLOR_WHITE);
+      snprintf(line, sizeof(line), "M1:%4ld PK:%4ld", (long)dc[0], (long)pk[0]);
+      SSD1306_GotoXY(0, 16);
+      SSD1306_Puts(line, &Font_7x10, SSD1306_COLOR_WHITE);
+      snprintf(line, sizeof(line), "M2:%4ld PK:%4ld", (long)dc[1], (long)pk[1]);
+      SSD1306_GotoXY(0, 32);
+      SSD1306_Puts(line, &Font_7x10, SSD1306_COLOR_WHITE);
+      snprintf(line, sizeof(line), "M3:%4ld PK:%4ld", (long)dc[2], (long)pk[2]);
+      SSD1306_GotoXY(0, 48);
+      SSD1306_Puts(line, &Font_7x10, SSD1306_COLOR_WHITE);
+      SSD1306_UpdateScreen();
+    }
+
+    HAL_Delay(200);
+  }
+#endif
+
   /* Power-up delay & OLED init */
   HAL_Delay(100);
   SSD1306_Init();
 
+#ifdef OLED_HELLO_TEST
+  SSD1306_Fill(SSD1306_COLOR_BLACK);
+  SSD1306_GotoXY(0, 0);
+  SSD1306_Puts("HELLO WORLD!", &Font_7x10, SSD1306_COLOR_WHITE);
+  SSD1306_GotoXY(0, 18);
+  SSD1306_Puts("OLED I2C1 OK", &Font_7x10, SSD1306_COLOR_WHITE);
+  SSD1306_GotoXY(0, 34);
+  SSD1306_Puts("SCL:PB6 SDA:PB7", &Font_7x10, SSD1306_COLOR_WHITE);
+  SSD1306_GotoXY(0, 50);
+  SSD1306_Puts("STM32F103C6 TEST", &Font_7x10, SSD1306_COLOR_WHITE);
+  SSD1306_UpdateScreen();
+  uart_print("\r\nOLED HELLO WORLD READY (PB6=SCL, PB7=SDA)\r\n");
+  while (1)
+  {
+    HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+    HAL_Delay(500);
+  }
+#endif
+
+  /* Probe OLED once (skip I2C timeouts if disconnected) */
+  g_oled_ok = (HAL_I2C_IsDeviceReady(&hi2c1, 0x78U, 1U, 20U) == HAL_OK) ? 1U : 0U;
+  if (g_oled_ok)
+  {
+    SSD1306_Init();
+  }
+
   /* Reset software zero to Mic 1 (0 deg) and prompt user */
   g_current_steps = 0;
-  oled_show_boot("ALIGN -> MIC 1");
-  HAL_Delay(1500);
-  oled_show_boot("Calibrating...");
-
-  HAL_Delay(1000);
+  if (g_oled_ok)
+  {
+    oled_show_boot("ALIGN -> MIC 1");
+    HAL_Delay(1500);
+    oled_show_boot("Calibrating...");
+    HAL_Delay(1000);
+  }
+  else
+  {
+    HAL_Delay(200);
+  }
   calibrate_mics();
 
   snprintf(uart_buf, sizeof(uart_buf),
@@ -642,6 +1098,9 @@ int main(void)
   uart_print(uart_buf);
 
   oled_show_ready();
+  uart_send_stat();
+  uint32_t last_stat_tick = HAL_GetTick();
+  uint32_t last_oled_tick = HAL_GetTick();
 
   while (1)
   {
@@ -650,12 +1109,14 @@ int main(void)
     if (g_pause_requested)
     {
       enter_paused_state();
+      last_stat_tick = HAL_GetTick();
       continue;
     }
 
     if (!g_mic_ok[0] || !g_mic_ok[1] || !g_mic_ok[2])
     {
       oled_show_ready();
+      uart_send_stat();
       HAL_Delay(500);
       calibrate_mics();
       continue;
@@ -663,29 +1124,43 @@ int main(void)
 
     if (g_paused)
     {
-      char key = getPressedKey_edge();
+      char key = uart_poll_cmd();
       if (key != 0)
       {
-        g_oled_key = key;
+        g_oled_cmd = key;
         snprintf(uart_buf, sizeof(uart_buf), "KEY,%c\r\n", key);
         uart_print(uart_buf);
 
         if (key == 'A')
         {
-          g_a_div = 0;
-          g_a_cnt = 0;
-          g_a_armed = 0;
           g_pause_requested = 0;
           g_capturing_wave = 0;
           g_paused = 0;
+          g_resume_tick = HAL_GetTick();
+          uart_flush_rx();
           g_pause_monitor_en = 1;
           uart_print("KEY,RESUMED\r\n");
+          uart_send_stat();
           oled_show_ready();
           continue;
         }
+        else if (key == 'M')
+        {
+          g_motor_en = g_motor_en ? 0U : 1U;
+          uart_print(g_motor_en ? "MOTOR,ON\r\n" : "MOTOR,OFF\r\n");
+        }
+        else if (key == 'W')
+        {
+          g_wave_dump = g_wave_dump ? 0U : 1U;
+          uart_print(g_wave_dump ? "WAVE_DUMP,ON\r\n" : "WAVE_DUMP,OFF\r\n");
+        }
+        else if (key == 'G')
+        {
+          calibrate_mic_gains();
+        }
         else
         {
-          /* While paused, ONLY keys 1, 2, 3 move the motor (assuming boot = Mic 1) */
+          /* Keys 1, 2, 3 move the motor (assuming boot = Mic 1) */
           if      (key == '1') { stepper_goto_angle(0, 0);   oled_show_ready(); }
           else if (key == '2') { stepper_goto_angle(240, 0); oled_show_ready(); }
           else if (key == '3') { stepper_goto_angle(120, 0); oled_show_ready(); }
@@ -693,10 +1168,18 @@ int main(void)
 
           snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
           uart_print(uart_buf);
+          uart_send_stat();
+          last_stat_tick = HAL_GetTick();
         }
       }
 
-      HAL_Delay(20);
+      if ((HAL_GetTick() - last_stat_tick) >= STAT_IDLE_MS)
+      {
+        last_stat_tick = HAL_GetTick();
+        uart_send_stat();
+      }
+
+      HAL_Delay(15);
       continue;
     }
 
@@ -709,6 +1192,7 @@ int main(void)
       }
 
       g_event_count++;
+      g_last_hit_tick = HAL_GetTick();
 
       /* Exact equilateral triangle TDOA vector (0 deg = Mic 1, 120 = Mic 3, 240 = Mic 2):
        * u_east  = (dt12 - dt13) / sqrt(3)  (Q15: 18919 / 32768)
@@ -721,11 +1205,9 @@ int main(void)
       int32_t angle_asm = atan2_deg_asm(u_east, u_north);
       uint32_t asm_cycles = DWT->CYCCNT - c0;
 
-      /* Benchmark standard C atan2f() */
+      /* Benchmark integer C atan2 */
       c0 = DWT->CYCCNT;
-      float rad = atan2f((float)u_east, (float)u_north);
-      int32_t angle_c = (int32_t)(rad * 57.2957795f);
-      if (angle_c < 0) angle_c += 360;
+      int32_t angle_c = atan2_deg_c(u_east, u_north);
       uint32_t c_cycles = DWT->CYCCNT - c0;
 
       /* Log to PC over USART1 (PA9 TX / PA10 RX @ 115200) */
@@ -735,7 +1217,7 @@ int main(void)
       uart_print(uart_buf);
       (void)angle_c;
 
-      /* Rotate 28BYJ-48 stepper (full 360 deg shortest path, interruptible by 'A') */
+      /* Rotate 28BYJ-48 stepper if enabled (0 ms if motor OFF in Stage 2) */
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
       int32_t chg_deg = stepper_goto_angle(angle_asm, 1);
       if (g_pause_requested)
@@ -744,20 +1226,16 @@ int main(void)
         continue;
       }
 
-      oled_show_event(angle_asm, chg_deg, dt12, dt13, asm_cycles, c_cycles);
-      if (delay_ms_check_pause(HOLD_MS))
-      {
-        enter_paused_state();
-        continue;
-      }
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+      snprintf(uart_buf, sizeof(uart_buf), "CHG,%ld,%ld,%ld\r\n",
+               (long)angle_asm, (long)chg_deg, (long)motor_angle_deg());
+      uart_print(uart_buf);
 
-      /* Echo / motor noise lockout */
-      if (delay_ms_check_pause(LOCKOUT_MS))
-      {
-        enter_paused_state();
-        continue;
-      }
+      oled_show_event(angle_asm, chg_deg, dt12, dt13, asm_cycles, c_cycles);
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+      /* Non-blocking echo / motor noise lockout so 10 Hz mic sense stays live */
+      g_lockout_until_tick = HAL_GetTick() + (g_motor_en ? (HOLD_MS + LOCKOUT_MS) : 550U);
+      last_oled_tick = HAL_GetTick();
+      uart_send_stat();
     }
 
     if (g_pause_requested)
@@ -766,7 +1244,12 @@ int main(void)
       continue;
     }
 
-    oled_show_ready();
+    uart_send_stat();
+    if (g_oled_ok && (HAL_GetTick() - last_oled_tick) >= OLED_IDLE_MS)
+    {
+      last_oled_tick = HAL_GetTick();
+      oled_show_ready();
+    }
   }
 }
 
@@ -868,7 +1351,7 @@ static void MX_USART1_UART_Init(void)
 
   GPIO_InitStruct.Pin = GPIO_PIN_10;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   huart1.Instance = USART1;
@@ -966,27 +1449,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  /* 4x4 Keypad Columns (Outputs — overrides PA12 USB pull-up): PB3, PA15, PA12, PA11 */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
-  GPIO_InitStruct.Pin = GPIO_PIN_3;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15 | GPIO_PIN_12 | GPIO_PIN_11, GPIO_PIN_RESET);
-  GPIO_InitStruct.Pin = GPIO_PIN_15 | GPIO_PIN_12 | GPIO_PIN_11;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /* 4x4 Keypad Rows (Inputs with Pull-Down): PB7, PB6, PB5, PB4 */
-  GPIO_InitStruct.Pin = GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 }
 

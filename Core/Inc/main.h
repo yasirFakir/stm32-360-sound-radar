@@ -53,7 +53,7 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-void keypad_systick_1ms(void);
+void uart_systick_1ms(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/

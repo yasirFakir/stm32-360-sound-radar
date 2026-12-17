@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build_*/
 *.o
 *.d
 *.lst
@@ -7,7 +8,19 @@ build/
 *.bin
 *.map
 
+# Node / npm / caches
+node_modules/
+.npm/
+.cache/
+__pycache__/
+*.pyc
+
+# Runtime logs
+logs/
+*.log
+
 # IDE / temp files
 .mxproject
 *.bak
 *~
+.DS_Store
