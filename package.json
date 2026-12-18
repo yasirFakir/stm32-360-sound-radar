@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node --watch webapp/server.mjs",
-    "start": "node webapp/server.mjs"
+    "start": "node webapp/server.mjs",
+    "build:standalone": "node scripts/build-standalone.mjs"
   }
 }

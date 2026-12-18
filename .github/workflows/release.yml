@@ -1,0 +1,32 @@
+name: Build & Release Standalone Suite
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-standalone:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: dist/stm32-sound-radar-linux-x64
+          - os: windows-latest
+            asset: dist/stm32-sound-radar-win-x64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: npm run build:standalone
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
+          files: |
+            ${{ matrix.asset }}
+            firmware/stm32-360-sound-radar.hex

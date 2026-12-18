@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 build_*/
+dist/
 *.o
 *.d
 *.lst

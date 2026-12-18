@@ -6,20 +6,34 @@
 
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const WEBAPP_DIR = __dirname;
-const ROOT_DIR = path.dirname(WEBAPP_DIR);
+const EMBEDDED_ASSETS = globalThis.__EMBEDDED_ASSETS__ || null;
+const IS_WIN = process.platform === "win32";
+
+function getDirname() {
+  if (EMBEDDED_ASSETS) return process.cwd();
+  try {
+    return path.dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return process.cwd();
+  }
+}
+
+const WEBAPP_DIR = getDirname();
+const ROOT_DIR = EMBEDDED_ASSETS ? process.cwd() : path.dirname(WEBAPP_DIR);
 const INDEX_PATH = path.join(WEBAPP_DIR, "index.html");
 const SIG_DB_PATH = path.join(WEBAPP_DIR, "soundSignatures.json");
 const LOG_DIR = path.join(ROOT_DIR, "logs");
 
 function loadSignatureDb() {
   try {
+    if (EMBEDDED_ASSETS && EMBEDDED_ASSETS["soundSignatures.json"]) {
+      return JSON.parse(Buffer.from(EMBEDDED_ASSETS["soundSignatures.json"], "base64").toString("utf8"));
+    }
     return JSON.parse(fs.readFileSync(SIG_DB_PATH, "utf8"));
   } catch {
     return [];
@@ -27,10 +41,34 @@ function loadSignatureDb() {
 }
 const SOUND_SIGNATURES = loadSignatureDb();
 
-const HOST = process.env.HOST || "127.0.0.1";
-const PORT = Number(process.env.PORT || 8080);
+const cliPortArg = process.argv.find((a) => a.startsWith("--port="));
+const HOST = process.env.HOST || "0.0.0.0";
+const PORT = Number((cliPortArg && cliPortArg.split("=")[1]) || process.env.PORT || 8080);
+
+function listLanIps() {
+  const ips = [];
+  const ifaces = os.networkInterfaces();
+  for (const list of Object.values(ifaces)) {
+    for (const info of list || []) {
+      if (info.family === "IPv4" && !info.internal) ips.push(info.address);
+    }
+  }
+  return ips;
+}
 
 function listSerialPorts() {
+  if (IS_WIN) {
+    try {
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", "[System.IO.Ports.SerialPort]::getportnames() -join \"`n\""],
+        { encoding: "utf8", timeout: 3000 }
+      );
+      return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).sort();
+    } catch {
+      return [];
+    }
+  }
   const found = [];
   const devDir = "/dev";
   try {
@@ -81,6 +119,7 @@ class RadarHub {
     this.clients = new Set();
     this.serialFd = null;
     this.serialStream = null;
+    this.winSerialProc = null;
     this.serialBuf = "";
     this.recentValidHits = [];
     this.waveBuf = null;
@@ -641,35 +680,66 @@ class RadarHub {
 
   connectSerial(port, baud = 115200) {
     this.disconnectSerial();
-
-    execFileSync("stty", [
-      "-F", port, String(baud),
-      "raw", "-echo", "-echoe", "-echok", "-echoctl", "-echoke",
-      "-ixon", "-ixoff", "-crtscts", "min", "1", "time", "0",
-    ]);
-
-    const fd = fs.openSync(port, "r+");
-    this.serialFd = fd;
     this.serialBuf = "";
     this._openSessionLogs();
 
-    const stream = fs.createReadStream("", { fd, autoClose: false, encoding: "utf8" });
-    this.serialStream = stream;
+    if (IS_WIN) {
+      const psScript = [
+        `$p = New-Object System.IO.Ports.SerialPort '${port.replace(/'/g, "''")}', ${baud}, 'None', 8, 'One'`,
+        "$p.DtrEnable = $false; $p.RtsEnable = $false; $p.ReadTimeout = 100; $p.Open()",
+        "[Console]::Out.WriteLine('__WIN_SERIAL_OPEN__')",
+        "$inReader = [Console]::In",
+        "while ($p.IsOpen) {",
+        "  try { while ($p.BytesToRead -gt 0) { [Console]::Out.Write($p.ReadExisting()) }; [Console]::Out.Flush() } catch {}",
+        "  Start-Sleep -Milliseconds 10",
+        "}",
+      ].join("; ");
+      const proc = spawn("powershell.exe", ["-NoProfile", "-Command", psScript], { stdio: ["pipe", "pipe", "pipe"] });
+      this.winSerialProc = proc;
+      proc.stdout.setEncoding("utf8");
+      proc.stdout.on("data", (chunk) => {
+        this.serialBuf += chunk;
+        let idx;
+        while ((idx = this.serialBuf.indexOf("\n")) !== -1) {
+          const line = this.serialBuf.slice(0, idx).trim();
+          this.serialBuf = this.serialBuf.slice(idx + 1);
+          if (line && line !== "__WIN_SERIAL_OPEN__") this.processLine(line);
+        }
+      });
+      proc.on("exit", () => {
+        if (this.winSerialProc === proc) {
+          this._appendRaw("[HOST] Windows serial bridge closed");
+          this.disconnectSerial();
+        }
+      });
+    } else {
+      execFileSync("stty", [
+        "-F", port, String(baud),
+        "raw", "-echo", "-echoe", "-echok", "-echoctl", "-echoke",
+        "-ixon", "-ixoff", "-crtscts", "min", "1", "time", "0",
+      ]);
 
-    stream.on("data", (chunk) => {
-      this.serialBuf += chunk;
-      let idx;
-      while ((idx = this.serialBuf.indexOf("\n")) !== -1) {
-        const line = this.serialBuf.slice(0, idx);
-        this.serialBuf = this.serialBuf.slice(idx + 1);
-        this.processLine(line);
-      }
-    });
+      const fd = fs.openSync(port, "r+");
+      this.serialFd = fd;
 
-    stream.on("error", (err) => {
-      this._appendRaw(`[HOST] Serial error: ${err.message}`);
-      this.disconnectSerial();
-    });
+      const stream = fs.createReadStream("", { fd, autoClose: false, encoding: "utf8" });
+      this.serialStream = stream;
+
+      stream.on("data", (chunk) => {
+        this.serialBuf += chunk;
+        let idx;
+        while ((idx = this.serialBuf.indexOf("\n")) !== -1) {
+          const line = this.serialBuf.slice(0, idx);
+          this.serialBuf = this.serialBuf.slice(idx + 1);
+          this.processLine(line);
+        }
+      });
+
+      stream.on("error", (err) => {
+        this._appendRaw(`[HOST] Serial error: ${err.message}`);
+        this.disconnectSerial();
+      });
+    }
 
     this.state.connected = true;
     this.state.port = port;
@@ -685,6 +755,10 @@ class RadarHub {
   }
 
   disconnectSerial() {
+    if (this.winSerialProc) {
+      try { this.winSerialProc.kill(); } catch { /* ignore */ }
+      this.winSerialProc = null;
+    }
     if (this.serialStream) {
       try { this.serialStream.destroy(); } catch { /* ignore */ }
       this.serialStream = null;
@@ -705,11 +779,15 @@ class RadarHub {
     if (!clean) return { ok: false, error: "Empty command" };
     const wire = (clean.startsWith("J") || clean.startsWith("C")) ? `${clean}\n` : clean;
 
-    if (this.serialFd === null) {
+    if (this.serialFd === null && !this.winSerialProc) {
       return { ok: false, error: "Serial port is not connected" };
     }
     try {
-      fs.writeSync(this.serialFd, wire, null, "ascii");
+      if (this.winSerialProc) {
+        this.winSerialProc.stdin.write(wire, "ascii");
+      } else {
+        fs.writeSync(this.serialFd, wire, null, "ascii");
+      }
       if (this.state.debugStreamEnabled) {
         this._appendRaw(`[TX] ${clean}`);
         this.broadcast("raw", { ts: nowTimeStr(), line: `[TX] ${clean}` });
@@ -796,8 +874,25 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve static files from webapp/ safely
-    const relPath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+    // Serve static files from embedded bundle (standalone) or webapp/ disk
+    const relPath = (urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "")).replace(/\\/g, "/");
+    if (EMBEDDED_ASSETS) {
+      const b64 = EMBEDDED_ASSETS[relPath];
+      if (!b64) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const data = Buffer.from(b64, "base64");
+      const ext = path.extname(relPath).toLowerCase();
+      res.writeHead(200, {
+        "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+        "Content-Length": data.length,
+        "Cache-Control": "no-store",
+      });
+      res.end(data);
+      return;
+    }
     const filePath = path.resolve(WEBAPP_DIR, relPath);
     if (!filePath.startsWith(WEBAPP_DIR + path.sep) && filePath !== INDEX_PATH) {
       res.writeHead(403);
@@ -864,23 +959,38 @@ const server = http.createServer(async (req, res) => {
   res.end("Not found");
 });
 
-// Watch webapp/ recursively and auto-reload connected browsers on edit
-let reloadDebounce = null;
-try {
-  fs.watch(WEBAPP_DIR, { recursive: true }, (_evt, fname) => {
-    if (fname && fname.endsWith(".mjs")) return;
-    clearTimeout(reloadDebounce);
-    reloadDebounce = setTimeout(() => {
-      HUB.broadcast("reload", { ts: Date.now() });
-    }, 80);
-  });
-} catch {
-  // ignore
+// Watch webapp/ recursively in dev mode (skip in standalone binary)
+if (!EMBEDDED_ASSETS) {
+  let reloadDebounce = null;
+  try {
+    fs.watch(WEBAPP_DIR, { recursive: true }, (_evt, fname) => {
+      if (fname && fname.endsWith(".mjs")) return;
+      clearTimeout(reloadDebounce);
+      reloadDebounce = setTimeout(() => {
+        HUB.broadcast("reload", { ts: Date.now() });
+      }, 80);
+    });
+  } catch {
+    // ignore
+  }
 }
 
 server.listen(PORT, HOST, () => {
+  const localUrl = `http://127.0.0.1:${PORT}`;
   console.log("============================================================");
-  console.log("  STM32 360 Sound Radar — Node.js Auto-Reload Web App");
-  console.log(`  URL: http://${HOST}:${PORT}`);
+  console.log("  STM32 360 Sound Radar — Standalone Acoustic Suite");
+  console.log(`  Local:  ${localUrl}`);
+  for (const ip of listLanIps()) {
+    console.log(`  Mobile: http://${ip}:${PORT}`);
+  }
   console.log("============================================================");
+  if (EMBEDDED_ASSETS && !process.argv.includes("--no-open")) {
+    try {
+      if (IS_WIN) spawn("cmd.exe", ["/c", "start", "", localUrl], { detached: true, stdio: "ignore" }).unref();
+      else if (process.platform === "darwin") spawn("open", [localUrl], { detached: true, stdio: "ignore" }).unref();
+      else spawn("xdg-open", [localUrl], { detached: true, stdio: "ignore" }).unref();
+    } catch {
+      // ignore
+    }
+  }
 });
