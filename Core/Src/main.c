@@ -24,11 +24,13 @@ UART_HandleTypeDef huart1;
 #define VALIDITY_GATE_US   780   /* Max arrival spread across 25 cm array (us)   */
 #define MIN_SPREAD_US      20    /* Reject simultaneous flat noise (< 20 us)     */
 #define STEPS_PER_REV      2048  /* 28BYJ-48 full-step mode (360 degrees)        */
-#define STEP_DELAY_MS      3     /* Smooth, full-torque stepper speed            */
+#define STEP_DELAY_MS      2     /* Faster reliable full-torque stepper speed      */
 #define HOLD_MS            900   /* Hold OLED result before listening (motor ON)   */
 #define LOCKOUT_MS         350   /* Ignore echoes/motor noise after moving       */
 #define STAT_IDLE_MS       100U  /* Live Web App mic meter rate (10 Hz)          */
 #define OLED_IDLE_MS       1000U /* Idle OLED noise refresh interval             */
+#define CAL_FLASH_ADDR     0x08007C00U /* Last 1 KB Flash page (persistent motor cal) */
+#define CAL_MAGIC          0x36304341U /* "AC06" */
 /* -------------------------------------------- */
 
 /* 4-step full-drive sequence for 28BYJ-48 + ULN2003 (IN1..IN4 = PA4..PA7) */
@@ -67,6 +69,11 @@ static uint32_t g_lockout_until_tick = 0;           /* Non-blocking echo lockout
 static uint8_t  g_paused        = 1;  /* Start PAUSED until 'A' is received */
 static uint8_t  g_oled_ok       = 0;  /* Auto-detected at boot (0 = skip I2C stalls) */
 static uint8_t  g_motor_en      = 0;  /* 0 = Stage 2 radar-only (no motor delay), 1 = Motor ON */
+static uint8_t  g_motor_dir_inv = 0;  /* 1 = Invert physical stepper CW/CCW direction */
+static uint8_t  g_laser_manual  = 0;  /* 1 = Manual laser ON ('L' toggle in PAUSED mode) */
+static uint8_t  g_laser_state   = 0;
+static uint8_t  g_laser_blinks_rem = 0;
+static uint32_t g_laser_next_tick = 0; /* Next toggle timestamp for 3-flash arrival pattern */
 static uint8_t  g_wave_dump     = 0;  /* 1 = Dump 240x3 g_ring waveforms over UART ('W' toggle) */
 static char     g_oled_cmd      = '-';
 
@@ -99,6 +106,70 @@ static void dwt_init(void)
 static void uart_print(const char *s)
 {
   HAL_UART_Transmit(&huart1, (uint8_t *)s, (uint16_t)strlen(s), 200);
+}
+
+static void laser_start_triple_flash(void)
+{
+  if (g_laser_manual) return;
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+  g_laser_state = 1U;
+  g_laser_blinks_rem = 5U; /* ON -> OFF -> ON -> OFF -> ON -> OFF (3 flashes) */
+  g_laser_next_tick = HAL_GetTick() + 110U;
+}
+
+static void laser_service(void)
+{
+  if (g_laser_manual) return;
+  if (g_laser_blinks_rem > 0U && (int32_t)(HAL_GetTick() - g_laser_next_tick) >= 0)
+  {
+    g_laser_state = g_laser_state ? 0U : 1U;
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, g_laser_state ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    g_laser_blinks_rem--;
+    g_laser_next_tick = HAL_GetTick() + 110U;
+  }
+}
+
+typedef struct {
+  uint32_t magic;
+  int32_t  steps;
+  uint32_t flags;
+} cal_flash_t;
+
+static void flash_cal_load(void)
+{
+  const cal_flash_t *p = (const cal_flash_t *)CAL_FLASH_ADDR;
+  if (p->magic == CAL_MAGIC)
+  {
+    g_motor_en = (p->flags & 1U) ? 1U : 0U;
+    g_motor_dir_inv = (p->flags & 2U) ? 1U : 0U;
+    if (p->steps >= 0 && p->steps < STEPS_PER_REV)
+    {
+      g_current_steps = p->steps;
+    }
+  }
+}
+
+static void flash_cal_save(void)
+{
+  uint32_t flags = (g_motor_en ? 1U : 0U) | (g_motor_dir_inv ? 2U : 0U);
+  const cal_flash_t *p = (const cal_flash_t *)CAL_FLASH_ADDR;
+  if (p->magic == CAL_MAGIC && p->steps == g_current_steps && p->flags == flags)
+  {
+    return;
+  }
+  HAL_FLASH_Unlock();
+  FLASH_EraseInitTypeDef erase = {0};
+  uint32_t page_err = 0U;
+  erase.TypeErase = FLASH_TYPEERASE_PAGES;
+  erase.PageAddress = CAL_FLASH_ADDR;
+  erase.NbPages = 1U;
+  if (HAL_FLASHEx_Erase(&erase, &page_err) == HAL_OK)
+  {
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR, CAL_MAGIC);
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 4U, (uint32_t)g_current_steps);
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 8U, flags);
+  }
+  HAL_FLASH_Lock();
 }
 
 static int32_t motor_angle_deg(void)
@@ -170,7 +241,11 @@ static char uart_poll_cmd(void)
     if (c == 'g') c = 'G';
     if (c == 'm') c = 'M';
     if (c == 'w') c = 'W';
-    if (c == '1' || c == '2' || c == '3' || c == 'A' || c == 'G' || c == 'M' || c == 'W')
+    if (c == 'r') c = 'R';
+    if (c == 'z') c = 'Z';
+    if (c == 'l') c = 'L';
+    if (c == '1' || c == '2' || c == '3' || c == 'A' || c == 'G' || c == 'M' || c == 'W' ||
+        c == 'R' || c == 'Z' || c == 'L' || c == '[' || c == ']' || c == '<' || c == '>')
     {
       return c;
     }
@@ -320,6 +395,7 @@ static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
 
   /* Physical CW/CCW direction: +diff moves CW (toward Mic 3 at 120 deg) */
   int8_t dir = (diff >= 0) ? 1 : -1;
+  int8_t phys_dir = g_motor_dir_inv ? -dir : dir;
   int32_t count = (diff >= 0) ? diff : -diff;
   int32_t moved = 0;
 
@@ -329,7 +405,7 @@ static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
     {
       break;
     }
-    g_step_idx = (uint8_t)((g_step_idx + dir + 4) & 3U);
+    g_step_idx = (uint8_t)((g_step_idx + phys_dir + 4) & 3U);
     stepper_apply(g_step_idx);
     g_current_steps += dir;
     if (g_current_steps >= STEPS_PER_REV) g_current_steps -= STEPS_PER_REV;
@@ -340,6 +416,23 @@ static int32_t stepper_goto_angle(int32_t target_deg, uint8_t abort_on_pause)
   stepper_release();
 
   return (dir * moved * 360) / STEPS_PER_REV;
+}
+
+static void stepper_jog_steps(int32_t delta_steps)
+{
+  int8_t dir = (delta_steps >= 0) ? 1 : -1;
+  int8_t phys_dir = g_motor_dir_inv ? -dir : dir;
+  int32_t count = (delta_steps >= 0) ? delta_steps : -delta_steps;
+  for (int32_t i = 0; i < count; i++)
+  {
+    g_step_idx = (uint8_t)((g_step_idx + phys_dir + 4) & 3U);
+    stepper_apply(g_step_idx);
+    g_current_steps += dir;
+    if (g_current_steps >= STEPS_PER_REV) g_current_steps -= STEPS_PER_REV;
+    if (g_current_steps < 0)              g_current_steps += STEPS_PER_REV;
+    HAL_Delay(STEP_DELAY_MS);
+  }
+  stepper_release();
 }
 
 static void oled_show_boot(const char *msg)
@@ -1081,7 +1174,11 @@ static void enter_paused_state(void)
   if (g_current_steps != 0)
   {
     oled_show_boot("PAUSING -> MIC 1");
-    stepper_goto_angle(0, 0); /* Rotate cleanly back to Mic 1 (0 deg) */
+    if (!g_laser_manual) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+  g_laser_state = 0U;
+  g_laser_blinks_rem = 0U;
+  stepper_goto_angle(0, 0); /* Rotate cleanly back to Mic 1 (0 deg) */
+  flash_cal_save();
   }
   else
   {
@@ -1297,12 +1394,17 @@ int main(void)
   }
   calibrate_mics();
 
+  flash_cal_load();
   snprintf(uart_buf, sizeof(uart_buf),
            "\r\n=== Acoustic Waveform XCorr Ready (360 deg) ===\r\n"
            "BASE,%ld,%ld,%ld,SKEW_US,%ld\r\n"
            "ANGLE_DEG,DT12_US,DT13_US,ASM_CYC,C_CYC\r\n",
            (long)g_mic_base[0], (long)g_mic_base[1], (long)g_mic_base[2],
            (long)g_ch_skew_us);
+  uart_print(uart_buf);
+  uart_print(g_motor_en ? "MOTOR,ON\r\n" : "MOTOR,OFF\r\n");
+  uart_print(g_motor_dir_inv ? "MOTOR_DIR,INV\r\n" : "MOTOR_DIR,NORM\r\n");
+  snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
   uart_print(uart_buf);
 
   oled_show_ready();
@@ -1355,6 +1457,7 @@ int main(void)
         else if (key == 'M')
         {
           g_motor_en = g_motor_en ? 0U : 1U;
+          flash_cal_save();
           uart_print(g_motor_en ? "MOTOR,ON\r\n" : "MOTOR,OFF\r\n");
         }
         else if (key == 'W')
@@ -1366,12 +1469,40 @@ int main(void)
         {
           calibrate_mic_gains();
         }
+        else if (key == 'L')
+        {
+          g_laser_manual = g_laser_manual ? 0U : 1U;
+          g_laser_blinks_rem = 0U;
+          g_laser_state = g_laser_manual;
+          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, g_laser_manual ? GPIO_PIN_SET : GPIO_PIN_RESET);
+          uart_print(g_laser_manual ? "LASER,ON\r\n" : "LASER,OFF\r\n");
+        }
+        else if (key == 'R')
+        {
+          g_motor_dir_inv = g_motor_dir_inv ? 0U : 1U;
+          flash_cal_save();
+          uart_print(g_motor_dir_inv ? "MOTOR_DIR,INV\r\n" : "MOTOR_DIR,NORM\r\n");
+        }
+        else if (key == 'Z')
+        {
+          g_current_steps = 0;
+          flash_cal_save();
+          uart_print("MTR_ZERO,0\r\n");
+          uart_print("MTR_POS,0\r\n");
+          oled_show_ready();
+          uart_send_stat();
+          last_stat_tick = HAL_GetTick();
+        }
         else
         {
-          /* Keys 1, 2, 3 move the motor (assuming boot = Mic 1) */
-          if      (key == '1') { stepper_goto_angle(0, 0);   oled_show_ready(); }
-          else if (key == '2') { stepper_goto_angle(240, 0); oled_show_ready(); }
-          else if (key == '3') { stepper_goto_angle(120, 0); oled_show_ready(); }
+          /* Keys 1, 2, 3 aim mics; [, ], <, > manually jog stepper for calibration */
+          if      (key == '1') { stepper_goto_angle(0, 0);   oled_show_ready(); if (g_motor_en) laser_start_triple_flash(); }
+          else if (key == '2') { stepper_goto_angle(240, 0); oled_show_ready(); if (g_motor_en) laser_start_triple_flash(); }
+          else if (key == '3') { stepper_goto_angle(120, 0); oled_show_ready(); if (g_motor_en) laser_start_triple_flash(); }
+          else if (key == '[') { stepper_jog_steps(-15);     oled_show_ready(); }
+          else if (key == ']') { stepper_jog_steps(15);      oled_show_ready(); }
+          else if (key == '<') { stepper_jog_steps(-85);     oled_show_ready(); }
+          else if (key == '>') { stepper_jog_steps(85);      oled_show_ready(); }
           else                 { oled_show_ready(); }
 
           snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
@@ -1387,9 +1518,12 @@ int main(void)
         uart_send_stat();
       }
 
+      laser_service();
       HAL_Delay(15);
       continue;
     }
+
+    laser_service();
 
     if (capture_sound_wave(&dt12, &dt13))
     {
@@ -1465,6 +1599,7 @@ int main(void)
         enter_paused_state();
         continue;
       }
+      laser_start_triple_flash();
 
       snprintf(uart_buf, sizeof(uart_buf), "CHG,%ld,%ld,%ld\r\n",
                (long)angle_asm, (long)chg_deg, (long)motor_angle_deg());
@@ -1722,6 +1857,14 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* PB9 for 3-pin KY-008 laser module Signal (S) */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+  GPIO_InitStruct.Pin = GPIO_PIN_9;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* PB12 for Laser (optional, for later) */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);

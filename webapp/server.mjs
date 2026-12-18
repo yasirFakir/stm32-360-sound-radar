@@ -83,7 +83,6 @@ class RadarHub {
     this.serialStream = null;
     this.serialBuf = "";
     this.recentValidHits = [];
-    this.motionTrail = [];
     this.waveBuf = null;
     this.lastAlertTime = 0;
     this.lastAlertAngle = -999;
@@ -115,8 +114,9 @@ class RadarHub {
       lastKey: "-",
       waveDump: false,
       motorEn: false,
+      motorDirInv: false,
+      laserOn: false,
       lastAi: { cls: "-", prob: 0, burst: 0, pattern: "-", tailPct: 0, freqHz: 0, label: "-", prox: "MID", proxScore: 50, angle: 0, zone: "-" },
-      motion: { active: false, dir: "", spanDeg: 0, points: [] },
       lastWave: null,
       zones: [
         { name: "Front Door", start: 315, end: 44 },
@@ -195,67 +195,6 @@ class RadarHub {
       }
     }
     return `Sector ${a}°`;
-  }
-
-  _signedAngleDelta(fromDeg, toDeg) {
-    let d = ((toDeg - fromDeg + 540) % 360) - 180;
-    return d;
-  }
-
-  _updateMotionTrack(angle, prox = "MID", cls = "IMPULSE") {
-    if (cls === "CLUTTER") return;
-    const now = Date.now() / 1000;
-    const rFrac = prox === "NEAR" ? 0.34 : prox === "FAR" ? 0.86 : 0.62;
-    this.motionTrail = this.motionTrail.filter((p) => now - p.t <= 7.5);
-    const last = this.motionTrail[this.motionTrail.length - 1];
-
-    let smoothAngle = angle;
-    let smoothR = rFrac;
-    if (last) {
-      const step = this._signedAngleDelta(last.angle, angle);
-      if (Math.abs(step) < 7) {
-        last.t = now;
-        last.rFrac = last.rFrac * 0.7 + rFrac * 0.3;
-        last.prox = prox;
-        return;
-      }
-      if (Math.abs(step) > 75 && this.motionTrail.length >= 2) {
-        // Reject scattered jump instead of zig-zagging the trail
-        return;
-      }
-      // Circular EMA smoothing so jitter doesn't create sharp zig-zags
-      smoothAngle = (last.angle + step * 0.45 + 360) % 360;
-      smoothR = last.rFrac * 0.65 + rFrac * 0.35;
-    }
-
-    this.motionTrail.push({ angle: smoothAngle, rFrac: smoothR, prox, t: now });
-    if (this.motionTrail.length > 10) this.motionTrail.shift();
-
-    if (this.motionTrail.length >= 3) {
-      const steps = [];
-      for (let i = 1; i < this.motionTrail.length; i++) {
-        steps.push(this._signedAngleDelta(this.motionTrail[i - 1].angle, this.motionTrail[i].angle));
-      }
-      const tail2 = steps.slice(-2);
-      const allCw = tail2.every((s) => s >= 5);
-      const allCcw = tail2.every((s) => s <= -5);
-      const netSpan = steps.reduce((a, b) => a + b, 0);
-      if ((allCw || allCcw) && Math.abs(netSpan) >= 20) {
-        this.state.motion = {
-          active: true,
-          dir: netSpan >= 0 ? "CW" : "CCW",
-          spanDeg: Math.round(Math.abs(netSpan)),
-          points: this.motionTrail.map(({ angle: a, rFrac: rf, prox: pr }) => ({ angle: a, rFrac: rf, prox: pr })),
-        };
-        return;
-      }
-    }
-    this.state.motion = {
-      active: false,
-      dir: "",
-      spanDeg: 0,
-      points: this.motionTrail.map(({ angle: a, rFrac: rf, prox: pr }) => ({ angle: a, rFrac: rf, prox: pr })),
-    };
   }
 
   _rangeScore(val, [lo, hi]) {
@@ -466,13 +405,52 @@ class RadarHub {
       this.broadcast("state", this.snapshot());
     } else if (line.startsWith("MOTOR,")) {
       this.state.motorEn = line === "MOTOR,ON";
-      this._appendHistory({ ts: nowTs, kind: "KEY", detail: line });
+      this._appendHistory({
+        ts: nowTs,
+        kind: "MOTOR",
+        angle: this.state.motorDeg,
+        detail: this.state.motorEn ? "Stepper enabled (PA4..PA7)" : "Stepper disabled (radar-only)",
+      });
+      this.broadcast("state", this.snapshot());
+    } else if (line.startsWith("LASER,")) {
+      this.state.laserOn = line === "LASER,ON";
+      this._appendHistory({
+        ts: nowTs,
+        kind: "MOTOR",
+        angle: this.state.motorDeg,
+        detail: this.state.laserOn ? "Laser PB9 ON (manual)" : "Laser PB9 OFF",
+      });
+      this.broadcast("state", this.snapshot());
+    } else if (line.startsWith("MOTOR_DIR,")) {
+      this.state.motorDirInv = line === "MOTOR_DIR,INV";
+      this._appendHistory({
+        ts: nowTs,
+        kind: "MOTOR",
+        angle: this.state.motorDeg,
+        detail: this.state.motorDirInv ? "Motor direction: REVERSED" : "Motor direction: NORMAL",
+      });
+      this.broadcast("state", this.snapshot());
+    } else if (line.startsWith("MTR_ZERO,")) {
+      this.state.motorDeg = 0;
+      this.state.targetDeg = 0;
+      this._appendHistory({
+        ts: nowTs,
+        kind: "MOTOR",
+        angle: 0,
+        detail: "Calibrated current position as 0° (Mic 1)",
+      });
       this.broadcast("state", this.snapshot());
     } else if (line.startsWith("MTR_POS,") && parts.length >= 2) {
       const mtr = Number.parseInt(parts[1], 10);
       if (!Number.isNaN(mtr)) {
         this.state.motorDeg = mtr;
         this.state.targetDeg = mtr;
+        this._appendHistory({
+          ts: nowTs,
+          kind: "MOTOR",
+          angle: mtr,
+          detail: this.state.motorEn ? `Manual aim to ${mtr}°` : `Virtual aim ${mtr}° (motor OFF)`,
+        });
         this.broadcast("state", this.snapshot());
       }
     } else if (line.startsWith("CHG,") && parts.length >= 4) {
@@ -485,6 +463,15 @@ class RadarHub {
         this.state.motorDeg = mtr;
         const last = this.state.history[this.state.history.length - 1];
         if (last && last.kind === "HIT" && last.angle === tgt) last.chg = chg;
+        if (this.state.motorEn && chg !== 0) {
+          this._appendHistory({
+            ts: nowTs,
+            kind: "MOTOR",
+            angle: mtr,
+            chg,
+            detail: `Slewed ${chg >= 0 ? "+" : ""}${chg}° to ${tgt}°`,
+          });
+        }
         this.broadcast("state", this.snapshot());
       }
     } else if (line.startsWith("AI,") && parts.length >= 6) {
@@ -516,7 +503,6 @@ class RadarHub {
         angle,
         zone,
       };
-      this._updateMotionTrack(angle, prox, cls);
       const lastHist = this.state.history[this.state.history.length - 1];
       if (lastHist && lastHist.kind === "HIT") {
         lastHist.aiCls = cls;

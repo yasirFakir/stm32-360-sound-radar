@@ -48,8 +48,8 @@ export function renderTelemetryConsole(d) {
           let cls = "";
           if (h.kind === "HIT") cls = "success";
           else if (h.kind === "DROP") cls = "error";
-          else if (h.kind === "KEY") cls = "primary";
-          const chg = h.chg !== undefined && h.kind === "HIT" ? `${h.chg >= 0 ? "+" : ""}${h.chg}°` : "--";
+          else if (h.kind === "KEY" || h.kind === "MOTOR") cls = "primary";
+          const chg = h.chg !== undefined && (h.kind === "HIT" || h.kind === "MOTOR") ? `${h.chg >= 0 ? "+" : ""}${h.chg}°` : "--";
           const label = h.aiLabel || h.aiPattern || h.aiCls;
           const detail = h.kind === "HIT" && label
             ? `${label}${h.prox ? ` [${h.prox}]` : ""}${h.zone ? ` · ${h.zone}` : ""}${h.aiFreqHz ? ` · ~${h.aiFreqHz} Hz` : ""}${h.aiBurst > 1 ? ` (${h.aiBurst}×)` : ""}${h.aiTailPct ? ` · tail ${h.aiTailPct}%` : ""}`

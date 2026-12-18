@@ -48,6 +48,23 @@ async function refreshPorts() {
 }
 
 async function sendCmd(cmd) {
+  const needsPause = ["1", "2", "3", "M", "W", "G", "[", "]", "<", ">", "Z", "R", "L"].includes(cmd);
+  if (needsPause && appState.data?.mode === "LISTEN") {
+    const pRes = await apiCall("/api/command", "POST", { cmd: "A" });
+    if (!pRes.ok) {
+      showToast(pRes.error || "Failed to pause radar", "error");
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (["1", "2", "3"].includes(cmd) && !appState.data?.motorEn) {
+    const mRes = await apiCall("/api/command", "POST", { cmd: "M" });
+    if (!mRes.ok) {
+      showToast(mRes.error || "Failed to enable motor", "error");
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
   const res = await apiCall("/api/command", "POST", { cmd });
   if (!res.ok) {
     showToast(res.error || "Command failed", "error");
@@ -58,6 +75,13 @@ async function sendCmd(cmd) {
     "1": "Aiming Mic 1 (0°)",
     "2": "Aiming Mic 2 (240°)",
     "3": "Aiming Mic 3 (120°)",
+    "[": "Jogged CCW -2.6°",
+    "]": "Jogged CW +2.6°",
+    "<": "Jogged CCW -15°",
+    ">": "Jogged CW +15°",
+    Z: "Set current position as 0° (Mic 1)",
+    R: "Toggled Motor CW/CCW direction",
+    L: "Toggled Laser (PB9)",
     W: "Toggled Wave Dump (W)",
     M: "Toggled Motor (M)",
     G: "Calibrating Mic Gains (G)",
@@ -68,18 +92,6 @@ async function sendCmd(cmd) {
 function applySnapshot(d) {
   appState.data = d;
   radar.setTarget(d.targetDeg ?? d.motorDeg ?? 0, d.mode);
-  radar.setMotion(d.motion);
-
-  const motBadge = $("motionBadge");
-  if (motBadge) {
-    if (d.motion?.active) {
-      motBadge.textContent = `MOVING ${d.motion.dir} (${d.motion.spanDeg}°)`;
-      motBadge.className = "m3-chip primary";
-    } else {
-      motBadge.textContent = "STATIONARY";
-      motBadge.className = "m3-chip";
-    }
-  }
 
   const dot = $("liveDot");
   if (dot) {
@@ -111,7 +123,29 @@ function applySnapshot(d) {
   if (discBtn) discBtn.disabled = !d.connected;
 
   $("kpiBearing").textContent = `${d.targetDeg ?? 0}°`;
-  $("kpiMotorSub").textContent = `Motor: ${d.motorDeg ?? 0}° | Δ ${d.lastChgDeg >= 0 ? "+" : ""}${d.lastChgDeg ?? 0}°`;
+  $("kpiMotorSub").textContent = `Motor: ${d.motorEn ? "ON" : "OFF"} · ${d.motorDeg ?? 0}° | Δ ${d.lastChgDeg >= 0 ? "+" : ""}${d.lastChgDeg ?? 0}°`;
+  const mBadge = $("motorStatusBadge");
+  if (mBadge) {
+    mBadge.textContent = d.motorEn ? `MOTOR: ON · ${d.motorDeg ?? 0}°` : "MOTOR: OFF";
+    mBadge.className = d.motorEn ? "m3-chip primary" : "m3-chip";
+  }
+  const calDeg = $("calMotorDeg");
+  if (calDeg) calDeg.textContent = `${d.motorDeg ?? 0}°`;
+  const calEn = $("calMotorEnChip");
+  if (calEn) {
+    calEn.textContent = d.motorEn ? "MOTOR: ON" : "MOTOR: OFF";
+    calEn.className = d.motorEn ? "m3-chip primary" : "m3-chip";
+  }
+  const calDir = $("calMotorDirChip");
+  if (calDir) {
+    calDir.textContent = d.motorDirInv ? "DIR: REVERSED" : "DIR: NORMAL";
+    calDir.className = d.motorDirInv ? "m3-chip primary" : "m3-chip";
+  }
+  const btnLaser = $("btnLaserToggle");
+  if (btnLaser) {
+    btnLaser.textContent = d.laserOn ? "LASER: ON (L)" : "LASER: OFF (L)";
+    btnLaser.className = d.laserOn ? "m3-btn m3-btn-tonal active-teal" : "m3-btn m3-btn-outlined";
+  }
   $("kpiEvents").textContent = d.events ?? 0;
   $("kpiDrops").textContent = `Drops: ${d.drops ?? 0}`;
 

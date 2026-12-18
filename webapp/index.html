@@ -37,6 +37,7 @@
           <div class="m3-tab-pills">
             <button class="m3-tab-btn view-tab-btn active" data-view="radarView" type="button">Live Radar</button>
             <button class="m3-tab-btn view-tab-btn" data-view="logsView" type="button">Logs &amp; Waveforms</button>
+            <button class="m3-tab-btn view-tab-btn" data-view="motorCalView" type="button">Motor Calibration</button>
           </div>
         </div>
 
@@ -120,7 +121,7 @@
           <div class="m3-card-header">
             <h2 class="m3-card-title">360° Polar Sound Radar</h2>
             <div class="m3-group">
-              <span id="motionBadge" class="m3-chip">STATIONARY</span>
+              <span id="motorStatusBadge" class="m3-chip">MOTOR: OFF</span>
               <span id="aiClassBadge" class="m3-chip">AI: READY</span>
             </div>
           </div>
@@ -239,6 +240,66 @@
           </form>
         </div>
       </section>
+    </section>
+
+    <!-- VIEW 3: Motor Calibration Page -->
+    <section id="motorCalView" class="view-panel">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;">
+        <section class="m3-card">
+          <div class="m3-card-header">
+            <h2 class="m3-card-title">1. Rotate Turret &amp; Set 0° Origin</h2>
+            <div class="m3-group">
+              <span id="calMotorEnChip" class="m3-chip">MOTOR: OFF</span>
+              <span id="calMotorDirChip" class="m3-chip">DIR: NORMAL</span>
+            </div>
+          </div>
+          <div class="m3-card-body" style="display:flex;flex-direction:column;gap:16px;">
+            <div class="m3-kpi hero">
+              <span class="m3-kpi-label">Current Logical Angle</span>
+              <span id="calMotorDeg" class="m3-kpi-value">0°</span>
+              <span class="m3-kpi-sub">Point laser at Mic 1, then click Set 0°</span>
+            </div>
+
+            <div>
+              <div class="m3-card-meta" style="margin-bottom:8px;">Manual Stepper Jog (CCW / CW)</div>
+              <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;">
+                <button class="m3-btn m3-btn-outlined" type="button" data-cmd="<">↺ -15°</button>
+                <button class="m3-btn m3-btn-outlined" type="button" data-cmd="[">↺ -2.6°</button>
+                <button class="m3-btn m3-btn-outlined" type="button" data-cmd="]">↻ +2.6°</button>
+                <button class="m3-btn m3-btn-outlined" type="button" data-cmd=">">↻ +15°</button>
+              </div>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:10px;">
+              <button class="m3-btn m3-btn-filled" type="button" data-cmd="Z" style="flex:1;">SET CURRENT AS 0° (MIC 1)</button>
+              <button id="btnFlipDir" class="m3-btn m3-btn-tonal" type="button" data-cmd="R">FLIP CW / CCW (R)</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="m3-card">
+          <div class="m3-card-header">
+            <h2 class="m3-card-title">2. Verify 0° / 120° / 240° Alignment</h2>
+            <span class="m3-card-meta">PA4..PA7 · 28BYJ-48</span>
+          </div>
+          <div class="m3-card-body" style="display:flex;flex-direction:column;gap:14px;">
+            <p class="m3-card-meta" style="line-height:1.5;">
+              After setting <strong>0°</strong> at Mic 1, test aiming toward <strong>Mic 3 (120°)</strong> and <strong>Mic 2 (240°)</strong>.
+              If it rotates the wrong way, click <strong>Flip CW / CCW (R)</strong> and re-zero.
+            </p>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+              <button class="m3-btn m3-btn-tonal" type="button" data-cmd="1">AIM M1 (0°)</button>
+              <button class="m3-btn m3-btn-tonal" type="button" data-cmd="3">AIM M3 (120°)</button>
+              <button class="m3-btn m3-btn-tonal" type="button" data-cmd="2">AIM M2 (240°)</button>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <button class="m3-btn m3-btn-outlined" type="button" data-cmd="M">TOGGLE MOTOR (M)</button>
+              <button id="btnLaserToggle" class="m3-btn m3-btn-outlined" type="button" data-cmd="L">LASER: OFF (L)</button>
+              <span class="m3-card-meta">PB9 (S) · Auto-flashes on hits</span>
+            </div>
+          </div>
+        </section>
+      </div>
     </section>
   </div>
 

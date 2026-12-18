@@ -5,7 +5,6 @@ export class RadarCanvas {
     this.needleDeg = 0;
     this.targetNeedleDeg = 0;
     this.blips = [];
-    this.motion = { active: false, dir: "", spanDeg: 0, points: [] };
     this.mode = "DISCONNECTED";
     this._raf = null;
   }
@@ -20,13 +19,8 @@ export class RadarCanvas {
     this.blips.push({ angle, rFrac, t: Date.now() });
   }
 
-  setMotion(motion) {
-    this.motion = motion || { active: false, dir: "", spanDeg: 0, points: [] };
-  }
-
   clearBlips() {
     this.blips = [];
-    this.motion = { active: false, dir: "", spanDeg: 0, points: [] };
   }
 
   start() {
@@ -128,45 +122,6 @@ export class RadarCanvas {
     if (diff > 180) diff -= 360;
     if (diff < -180) diff += 360;
     this.needleDeg = (this.needleDeg + diff * 0.22 + 360) % 360;
-
-    // Smooth Bezier motion trail + directional arrowhead
-    const rawPts = this.motion?.points || [];
-    if (rawPts.length >= 2) {
-      const xy = rawPts.map((p) => {
-        const rf = p.rFrac || (p.prox === "NEAR" ? 0.34 : p.prox === "FAR" ? 0.86 : 0.62);
-        const rad = (p.angle - 90) * (Math.PI / 180);
-        return { x: cx + Math.cos(rad) * (R * rf), y: cy + Math.sin(rad) * (R * rf) };
-      });
-      ctx.save();
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(xy[0].x, xy[0].y);
-      for (let i = 1; i < xy.length - 1; i++) {
-        const mx = (xy[i].x + xy[i + 1].x) * 0.5;
-        const my = (xy[i].y + xy[i + 1].y) * 0.5;
-        ctx.quadraticCurveTo(xy[i].x, xy[i].y, mx, my);
-      }
-      const tip = xy[xy.length - 1];
-      const prev = xy[xy.length - 2];
-      ctx.lineTo(tip.x, tip.y);
-      ctx.strokeStyle = this.motion.active ? cSecondary : `${cSecondary}66`;
-      ctx.lineWidth = (this.motion.active ? 3 : 1.75) * dpr;
-      ctx.stroke();
-
-      if (this.motion.active) {
-        const ang = Math.atan2(tip.y - prev.y, tip.x - prev.x);
-        const head = 9 * dpr;
-        ctx.beginPath();
-        ctx.moveTo(tip.x, tip.y);
-        ctx.lineTo(tip.x - head * Math.cos(ang - 0.45), tip.y - head * Math.sin(ang - 0.45));
-        ctx.lineTo(tip.x - head * Math.cos(ang + 0.45), tip.y - head * Math.sin(ang + 0.45));
-        ctx.closePath();
-        ctx.fillStyle = cSecondary;
-        ctx.fill();
-      }
-      ctx.restore();
-    }
 
     // Fading acoustic blips at proximity radius
     const now = Date.now();
