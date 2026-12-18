@@ -1,106 +1,108 @@
 /* ============================================================================
- * Material 3 Expressive — Muted Slate-Blue Palette (Light & Dark)
+ * Material 3 Expressive — Precision Acoustic Instrument Palette (Light & Dark)
+ * Flat tonal surfaces, zero gradients, high-contrast telemetry legibility
  * ============================================================================ */
 :root {
-  /* Muted Slate-Blue & Neutral Stone Palette (No Gradients) */
-  --md-sys-color-primary: #3F5975;
+  /* Instrument Teal-Slate Primary + Graphite Secondary + Signal Emerald Tertiary */
+  --md-sys-color-primary: #1F5A6E;
   --md-sys-color-on-primary: #FFFFFF;
-  --md-sys-color-primary-container: #DCE6F2;
-  --md-sys-color-on-primary-container: #15283C;
+  --md-sys-color-primary-container: #D4EBF2;
+  --md-sys-color-on-primary-container: #0A2E3B;
 
-  --md-sys-color-secondary: #56606D;
+  --md-sys-color-secondary: #4B5563;
   --md-sys-color-on-secondary: #FFFFFF;
-  --md-sys-color-secondary-container: #E2E6EC;
-  --md-sys-color-on-secondary-container: #1D242C;
+  --md-sys-color-secondary-container: #E5E8ED;
+  --md-sys-color-on-secondary-container: #1C222B;
 
-  --md-sys-color-tertiary: #45696B;
+  --md-sys-color-tertiary: #1E7A56;
   --md-sys-color-on-tertiary: #FFFFFF;
-  --md-sys-color-tertiary-container: #D9E8E9;
-  --md-sys-color-on-tertiary-container: #132C2E;
+  --md-sys-color-tertiary-container: #D3F0E3;
+  --md-sys-color-on-tertiary-container: #093524;
 
-  --md-sys-color-error: #A8383B;
+  --md-sys-color-error: #B3261E;
   --md-sys-color-on-error: #FFFFFF;
-  --md-sys-color-error-container: #F7DEDE;
-  --md-sys-color-on-error-container: #401012;
+  --md-sys-color-error-container: #F9DEDC;
+  --md-sys-color-on-error-container: #410E0B;
 
-  --md-sys-color-warning: #8A611C;
-  --md-sys-color-warning-container: #F4EAD6;
-  --md-sys-color-on-warning-container: #332104;
+  --md-sys-color-warning: #B4690E;
+  --md-sys-color-warning-container: #FBEBD3;
+  --md-sys-color-on-warning-container: #3B2002;
 
-  /* Neutral Stone Surface Hierarchy */
-  --md-sys-color-background: #F6F7F9;
-  --md-sys-color-on-background: #1A1C1F;
-  --md-sys-color-surface: #F6F7F9;
-  --md-sys-color-on-surface: #1A1C1F;
-  --md-sys-color-on-surface-variant: #525760;
+  /* Crisp Mineral Paper Surface Hierarchy */
+  --md-sys-color-background: #F7F8FA;
+  --md-sys-color-on-background: #14191F;
+  --md-sys-color-surface: #F7F8FA;
+  --md-sys-color-on-surface: #14191F;
+  --md-sys-color-on-surface-variant: #525C68;
   --md-sys-color-surface-container-lowest: #FFFFFF;
-  --md-sys-color-surface-container-low: #EFF1F5;
-  --md-sys-color-surface-container: #E8EBF0;
-  --md-sys-color-surface-container-high: #E0E4EA;
-  --md-sys-color-surface-container-highest: #D8DCE4;
-  --md-sys-color-outline: #747982;
-  --md-sys-color-outline-variant: #CDD2DA;
+  --md-sys-color-surface-container-low: #F0F3F6;
+  --md-sys-color-surface-container: #E8ECF1;
+  --md-sys-color-surface-container-high: #DFE5EC;
+  --md-sys-color-surface-container-highest: #D5DCE6;
+  --md-sys-color-outline: #737E8C;
+  --md-sys-color-outline-variant: #CFD6E0;
 
   /* Typography */
   --md-sys-typescale-brand: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --md-sys-typescale-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
   /* Expressive Shape Scale */
-  --md-sys-shape-corner-small: 12px;
+  --md-sys-shape-corner-small: 10px;
   --md-sys-shape-corner-medium: 16px;
-  --md-sys-shape-corner-large: 24px;
+  --md-sys-shape-corner-large: 22px;
   --md-sys-shape-corner-extra-large: 28px;
   --md-sys-shape-corner-full: 9999px;
 
-  /* Expressive Spring Motion */
+  /* Expressive Motion */
   --md-sys-motion-spring-spatial: cubic-bezier(0.38, 1.21, 0.22, 1);
   --md-sys-motion-standard: cubic-bezier(0.2, 0, 0, 1);
 
   /* Elevation */
-  --md-sys-elevation-1: 0 1px 3px rgba(26, 28, 31, 0.06), 0 1px 2px rgba(26, 28, 31, 0.04);
-  --md-sys-elevation-2: 0 4px 14px rgba(26, 28, 31, 0.07), 0 2px 4px rgba(26, 28, 31, 0.04);
-  --md-sys-elevation-3: 0 8px 22px rgba(63, 89, 117, 0.12);
+  --md-sys-elevation-1: 0 1px 3px rgba(20, 25, 31, 0.06), 0 1px 2px rgba(20, 25, 31, 0.04);
+  --md-sys-elevation-2: 0 4px 14px rgba(20, 25, 31, 0.07), 0 2px 4px rgba(20, 25, 31, 0.04);
+  --md-sys-elevation-3: 0 8px 22px rgba(31, 90, 110, 0.14);
 }
 
 .m3-dark {
-  --md-sys-color-primary: #A9C3DF;
-  --md-sys-color-on-primary: #12263A;
-  --md-sys-color-primary-container: #273B52;
-  --md-sys-color-on-primary-container: #DCE6F2;
+  --md-sys-color-primary: #72C4DC;
+  --md-sys-color-on-primary: #072834;
+  --md-sys-color-primary-container: #184352;
+  --md-sys-color-on-primary-container: #D4EBF2;
 
-  --md-sys-color-secondary: #B9C3CF;
-  --md-sys-color-on-secondary: #222931;
-  --md-sys-color-secondary-container: #353D47;
-  --md-sys-color-on-secondary-container: #E2E6EC;
+  --md-sys-color-secondary: #B0BAC5;
+  --md-sys-color-on-secondary: #1E252E;
+  --md-sys-color-secondary-container: #2D3540;
+  --md-sys-color-on-secondary-container: #E5E8ED;
 
-  --md-sys-color-tertiary: #A6C8CA;
-  --md-sys-color-on-tertiary: #152E30;
-  --md-sys-color-tertiary-container: #2C4648;
-  --md-sys-color-on-tertiary-container: #D9E8E9;
+  --md-sys-color-tertiary: #6DD5A8;
+  --md-sys-color-on-tertiary: #063322;
+  --md-sys-color-tertiary-container: #174D38;
+  --md-sys-color-on-tertiary-container: #D3F0E3;
 
   --md-sys-color-error: #F2B8B5;
-  --md-sys-color-on-error: #5A1618;
-  --md-sys-color-error-container: #7D2629;
-  --md-sys-color-on-error-container: #F7DEDE;
+  --md-sys-color-on-error: #601410;
+  --md-sys-color-error-container: #8C1D18;
+  --md-sys-color-on-error-container: #F9DEDC;
 
-  --md-sys-color-warning: #E5C78E;
-  --md-sys-color-warning-container: #473618;
-  --md-sys-color-on-warning-container: #F4EAD6;
+  --md-sys-color-warning: #F0B45A;
+  --md-sys-color-warning-container: #523407;
+  --md-sys-color-on-warning-container: #FBEBD3;
 
-  --md-sys-color-background: #121417;
-  --md-sys-color-on-background: #E4E6EA;
-  --md-sys-color-surface: #121417;
-  --md-sys-color-on-surface: #E4E6EA;
-  --md-sys-color-on-surface-variant: #9CA2AC;
-  --md-sys-color-surface-container-lowest: #0C0E11;
-  --md-sys-color-surface-container-low: #181B20;
-  --md-sys-color-surface-container: #1F2329;
-  --md-sys-color-surface-container-high: #282C33;
-  --md-sys-color-surface-container-highest: #31363F;
-  --md-sys-color-outline: #747A84;
-  --md-sys-color-outline-variant: #373C45;
+  /* Low-Glare Charcoal Surfaces */
+  --md-sys-color-background: #0F1418;
+  --md-sys-color-on-background: #E4E9EE;
+  --md-sys-color-surface: #0F1418;
+  --md-sys-color-on-surface: #E4E9EE;
+  --md-sys-color-on-surface-variant: #98A3AF;
+  --md-sys-color-surface-container-lowest: #0A0E11;
+  --md-sys-color-surface-container-low: #171E24;
+  --md-sys-color-surface-container: #1E262D;
+  --md-sys-color-surface-container-high: #263038;
+  --md-sys-color-surface-container-highest: #2F3B45;
+  --md-sys-color-outline: #6E7A87;
+  --md-sys-color-outline-variant: #313C46;
 
-  --md-sys-elevation-1: 0 1px 3px rgba(0, 0, 0, 0.35);
-  --md-sys-elevation-2: 0 6px 18px rgba(0, 0, 0, 0.35);
-  --md-sys-elevation-3: 0 12px 30px rgba(0, 0, 0, 0.45);
+  --md-sys-elevation-1: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --md-sys-elevation-2: 0 6px 18px rgba(0, 0, 0, 0.38);
+  --md-sys-elevation-3: 0 12px 28px rgba(0, 0, 0, 0.48);
 }

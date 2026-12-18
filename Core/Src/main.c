@@ -30,7 +30,7 @@ UART_HandleTypeDef huart1;
 #define STAT_IDLE_MS       100U  /* Live Web App mic meter rate (10 Hz)          */
 #define OLED_IDLE_MS       1000U /* Idle OLED noise refresh interval             */
 #define CAL_FLASH_ADDR     0x08007C00U /* Last 1 KB Flash page (persistent motor cal) */
-#define CAL_MAGIC          0x36304341U /* "AC06" */
+#define CAL_MAGIC          0x36304342U /* "AC07" */
 /* -------------------------------------------- */
 
 /* 4-step full-drive sequence for 28BYJ-48 + ULN2003 (IN1..IN4 = PA4..PA7) */
@@ -70,10 +70,11 @@ static uint8_t  g_paused        = 1;  /* Start PAUSED until 'A' is received */
 static uint8_t  g_oled_ok       = 0;  /* Auto-detected at boot (0 = skip I2C stalls) */
 static uint8_t  g_motor_en      = 0;  /* 0 = Stage 2 radar-only (no motor delay), 1 = Motor ON */
 static uint8_t  g_motor_dir_inv = 0;  /* 1 = Invert physical stepper CW/CCW direction */
-static uint8_t  g_laser_manual  = 0;  /* 1 = Manual laser ON ('L' toggle in PAUSED mode) */
+/* Laser modes: 0=AUTO (3x arrival flash), 1=ON, 2=BLINK, 3=OFF */
+static uint8_t  g_laser_mode    = 0;
 static uint8_t  g_laser_state   = 0;
 static uint8_t  g_laser_blinks_rem = 0;
-static uint32_t g_laser_next_tick = 0; /* Next toggle timestamp for 3-flash arrival pattern */
+static uint32_t g_laser_next_tick = 0; /* Next toggle timestamp */
 static uint8_t  g_wave_dump     = 0;  /* 1 = Dump 240x3 g_ring waveforms over UART ('W' toggle) */
 static char     g_oled_cmd      = '-';
 
@@ -108,9 +109,40 @@ static void uart_print(const char *s)
   HAL_UART_Transmit(&huart1, (uint8_t *)s, (uint16_t)strlen(s), 200);
 }
 
+static void laser_apply_mode(uint8_t mode)
+{
+  g_laser_mode = (uint8_t)(mode & 3U);
+  g_laser_blinks_rem = 0U;
+  if (g_laser_mode == 1U)
+  {
+    g_laser_state = 1U;
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+  }
+  else if (g_laser_mode == 2U)
+  {
+    g_laser_state = 1U;
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+    g_laser_next_tick = HAL_GetTick() + 350U;
+  }
+  else
+  {
+    g_laser_state = 0U;
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+  }
+}
+
+static void laser_emit_state(void)
+{
+  static const char *const names[4] = {"AUTO", "ON", "BLINK", "OFF"};
+  char b[32];
+  snprintf(b, sizeof(b), "LASER_MODE,%s\r\n", names[g_laser_mode & 3U]);
+  uart_print(b);
+  uart_print((g_laser_mode == 1U || g_laser_mode == 2U) ? "LASER,ON\r\n" : "LASER,OFF\r\n");
+}
+
 static void laser_start_triple_flash(void)
 {
-  if (g_laser_manual) return;
+  if (g_laser_mode != 0U) return;
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
   g_laser_state = 1U;
   g_laser_blinks_rem = 5U; /* ON -> OFF -> ON -> OFF -> ON -> OFF (3 flashes) */
@@ -119,7 +151,17 @@ static void laser_start_triple_flash(void)
 
 static void laser_service(void)
 {
-  if (g_laser_manual) return;
+  if (g_laser_mode == 2U)
+  {
+    if ((int32_t)(HAL_GetTick() - g_laser_next_tick) >= 0)
+    {
+      g_laser_state = g_laser_state ? 0U : 1U;
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, g_laser_state ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      g_laser_next_tick = HAL_GetTick() + 350U;
+    }
+    return;
+  }
+  if (g_laser_mode != 0U) return;
   if (g_laser_blinks_rem > 0U && (int32_t)(HAL_GetTick() - g_laser_next_tick) >= 0)
   {
     g_laser_state = g_laser_state ? 0U : 1U;
@@ -133,6 +175,7 @@ typedef struct {
   uint32_t magic;
   int32_t  steps;
   uint32_t flags;
+  int32_t  gain_q8[3];
 } cal_flash_t;
 
 static void flash_cal_load(void)
@@ -142,18 +185,27 @@ static void flash_cal_load(void)
   {
     g_motor_en = (p->flags & 1U) ? 1U : 0U;
     g_motor_dir_inv = (p->flags & 2U) ? 1U : 0U;
+    laser_apply_mode((uint8_t)((p->flags >> 2U) & 3U));
     if (p->steps >= 0 && p->steps < STEPS_PER_REV)
     {
       g_current_steps = p->steps;
+    }
+    for (int i = 0; i < 3; i++)
+    {
+      if (p->gain_q8[i] >= 64 && p->gain_q8[i] <= 4096)
+      {
+        g_gain_q8[i] = p->gain_q8[i];
+      }
     }
   }
 }
 
 static void flash_cal_save(void)
 {
-  uint32_t flags = (g_motor_en ? 1U : 0U) | (g_motor_dir_inv ? 2U : 0U);
+  uint32_t flags = (g_motor_en ? 1U : 0U) | (g_motor_dir_inv ? 2U : 0U) | ((uint32_t)(g_laser_mode & 3U) << 2U);
   const cal_flash_t *p = (const cal_flash_t *)CAL_FLASH_ADDR;
-  if (p->magic == CAL_MAGIC && p->steps == g_current_steps && p->flags == flags)
+  if (p->magic == CAL_MAGIC && p->steps == g_current_steps && p->flags == flags &&
+      p->gain_q8[0] == g_gain_q8[0] && p->gain_q8[1] == g_gain_q8[1] && p->gain_q8[2] == g_gain_q8[2])
   {
     return;
   }
@@ -168,6 +220,9 @@ static void flash_cal_save(void)
     HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR, CAL_MAGIC);
     HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 4U, (uint32_t)g_current_steps);
     HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 8U, flags);
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 12U, (uint32_t)g_gain_q8[0]);
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 16U, (uint32_t)g_gain_q8[1]);
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_FLASH_ADDR + 20U, (uint32_t)g_gain_q8[2]);
   }
   HAL_FLASH_Lock();
 }
@@ -244,8 +299,14 @@ static char uart_poll_cmd(void)
     if (c == 'r') c = 'R';
     if (c == 'z') c = 'Z';
     if (c == 'l') c = 'L';
+    if (c == 'o') c = 'O';
+    if (c == 'b') c = 'B';
+    if (c == 'k') c = 'K';
+    if (c == 'j') c = 'J';
+    if (c == 'c') c = 'C';
     if (c == '1' || c == '2' || c == '3' || c == 'A' || c == 'G' || c == 'M' || c == 'W' ||
-        c == 'R' || c == 'Z' || c == 'L' || c == '[' || c == ']' || c == '<' || c == '>')
+        c == 'R' || c == 'Z' || c == 'L' || c == 'O' || c == 'B' || c == 'K' || c == 'J' ||
+        c == 'C' || c == '[' || c == ']' || c == '<' || c == '>')
     {
       return c;
     }
@@ -255,6 +316,24 @@ static char uart_poll_cmd(void)
     (void)USART1->DR;
   }
   return 0;
+}
+
+static uint8_t uart_read_line(char *out, uint8_t max_len, uint32_t timeout_ms)
+{
+  uint8_t idx = 0;
+  uint32_t start = HAL_GetTick();
+  while ((HAL_GetTick() - start) < timeout_ms && idx + 1U < max_len)
+  {
+    uint32_t sr = USART1->SR;
+    if (sr & USART_SR_RXNE)
+    {
+      char c = (char)(USART1->DR & 0xFFU);
+      if (c == '\n' || c == '\r') break;
+      out[idx++] = c;
+    }
+  }
+  out[idx] = '\0';
+  return idx;
 }
 
 static inline uint16_t adc_read_ch(uint8_t ch)
@@ -596,6 +675,7 @@ static void calibrate_mic_gains(void)
   snprintf(buf, sizeof(buf), "GAIN_Q8,%ld,%ld,%ld\r\n",
            (long)g_gain_q8[0], (long)g_gain_q8[1], (long)g_gain_q8[2]);
   uart_print(buf);
+  flash_cal_save();
 }
 
 static uint32_t isqrt64(uint64_t x)
@@ -1174,10 +1254,13 @@ static void enter_paused_state(void)
   if (g_current_steps != 0)
   {
     oled_show_boot("PAUSING -> MIC 1");
-    if (!g_laser_manual) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
-  g_laser_state = 0U;
-  g_laser_blinks_rem = 0U;
-  stepper_goto_angle(0, 0); /* Rotate cleanly back to Mic 1 (0 deg) */
+    if (g_laser_mode == 0U)
+    {
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+      g_laser_state = 0U;
+      g_laser_blinks_rem = 0U;
+    }
+    stepper_goto_angle(0, 0); /* Rotate cleanly back to Mic 1 (0 deg) */
   flash_cal_save();
   }
   else
@@ -1406,6 +1489,10 @@ int main(void)
   uart_print(g_motor_dir_inv ? "MOTOR_DIR,INV\r\n" : "MOTOR_DIR,NORM\r\n");
   snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
   uart_print(uart_buf);
+  laser_emit_state();
+  snprintf(uart_buf, sizeof(uart_buf), "GAIN_Q8,%ld,%ld,%ld\r\n",
+           (long)g_gain_q8[0], (long)g_gain_q8[1], (long)g_gain_q8[2]);
+  uart_print(uart_buf);
 
   oled_show_ready();
   uart_send_stat();
@@ -1471,11 +1558,70 @@ int main(void)
         }
         else if (key == 'L')
         {
-          g_laser_manual = g_laser_manual ? 0U : 1U;
-          g_laser_blinks_rem = 0U;
-          g_laser_state = g_laser_manual;
-          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, g_laser_manual ? GPIO_PIN_SET : GPIO_PIN_RESET);
-          uart_print(g_laser_manual ? "LASER,ON\r\n" : "LASER,OFF\r\n");
+          laser_apply_mode((g_laser_mode == 1U) ? 3U : 1U);
+          flash_cal_save();
+          laser_emit_state();
+        }
+        else if (key == 'O')
+        {
+          laser_apply_mode(0U);
+          flash_cal_save();
+          laser_emit_state();
+        }
+        else if (key == 'B')
+        {
+          laser_apply_mode(2U);
+          flash_cal_save();
+          laser_emit_state();
+        }
+        else if (key == 'K')
+        {
+          laser_apply_mode(3U);
+          flash_cal_save();
+          laser_emit_state();
+        }
+        else if (key == 'J')
+        {
+          char arg[16];
+          if (uart_read_line(arg, sizeof(arg), 30U) > 0U)
+          {
+            int32_t deg = (int32_t)strtol(arg, NULL, 10);
+            if (deg >= -360 && deg <= 360 && deg != 0)
+            {
+              int32_t steps = (deg * STEPS_PER_REV) / 360;
+              if (steps == 0) steps = (deg > 0) ? 1 : -1;
+              stepper_jog_steps(steps);
+            }
+          }
+          oled_show_ready();
+          snprintf(uart_buf, sizeof(uart_buf), "MTR_POS,%ld\r\n", (long)motor_angle_deg());
+          uart_print(uart_buf);
+          uart_send_stat();
+          last_stat_tick = HAL_GetTick();
+        }
+        else if (key == 'C')
+        {
+          char arg[24];
+          if (uart_read_line(arg, sizeof(arg), 30U) > 0U)
+          {
+            char *comma = strchr(arg, ',');
+            if (comma != NULL)
+            {
+              *comma = '\0';
+              int32_t ch = (int32_t)strtol(arg, NULL, 10);
+              int32_t q8 = (int32_t)strtol(comma + 1, NULL, 10);
+              if (ch >= 0 && ch <= 2)
+              {
+                if (q8 < 64) q8 = 64;
+                if (q8 > 4096) q8 = 4096;
+                g_gain_q8[ch] = q8;
+                flash_cal_save();
+              }
+            }
+          }
+          snprintf(uart_buf, sizeof(uart_buf), "GAIN_Q8,%ld,%ld,%ld\r\n",
+                   (long)g_gain_q8[0], (long)g_gain_q8[1], (long)g_gain_q8[2]);
+          uart_print(uart_buf);
         }
         else if (key == 'R')
         {

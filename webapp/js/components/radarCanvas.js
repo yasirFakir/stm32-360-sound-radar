@@ -36,6 +36,7 @@ export class RadarCanvas {
   }
 
   _draw() {
+    if (document.hidden || this.canvas.offsetParent === null) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(260, Math.round(rect.width * dpr));

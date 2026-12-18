@@ -21,6 +21,8 @@ export function showToast(msg, kind = "info") {
 export function connectStream(handlers) {
   const es = new EventSource("/api/stream");
   es.addEventListener("state", (e) => handlers.onState?.(JSON.parse(e.data)));
+  es.addEventListener("patch", (e) => handlers.onPatch?.(JSON.parse(e.data)));
+  es.addEventListener("raw", (e) => handlers.onRaw?.(JSON.parse(e.data)));
   es.addEventListener("hit", (e) => handlers.onHit?.(JSON.parse(e.data)));
   es.addEventListener("alert", (e) => handlers.onAlert?.(JSON.parse(e.data)));
   es.addEventListener("drop", (e) => handlers.onDrop?.(JSON.parse(e.data)));

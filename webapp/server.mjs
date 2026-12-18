@@ -88,6 +88,8 @@ class RadarHub {
     this.lastAlertAngle = -999;
     this.logSessionPath = null;
     this.logLatestPath = path.join(LOG_DIR, "latest_session.log");
+    this.logSessionStream = null;
+    this.logLatestStream = null;
     this.state = this._initialState();
   }
 
@@ -116,6 +118,9 @@ class RadarHub {
       motorEn: false,
       motorDirInv: false,
       laserOn: false,
+      laserMode: "AUTO",
+      gainQ8: [1280, 256, 256],
+      debugStreamEnabled: true,
       lastAi: { cls: "-", prob: 0, burst: 0, pattern: "-", tailPct: 0, freqHz: 0, label: "-", prox: "MID", proxScore: 50, angle: 0, zone: "-" },
       lastWave: null,
       zones: [
@@ -146,27 +151,47 @@ class RadarHub {
     }
   }
 
+  broadcastPatch(patch) {
+    if (this.clients.size === 0) return;
+    this.broadcast("patch", { ...patch, updatedAt: this.state.updatedAt });
+  }
+
+  _closeSessionLogs() {
+    if (this.logSessionStream) {
+      try { this.logSessionStream.end(); } catch { /* ignore */ }
+      this.logSessionStream = null;
+    }
+    if (this.logLatestStream) {
+      try { this.logLatestStream.end(); } catch { /* ignore */ }
+      this.logLatestStream = null;
+    }
+  }
+
   _openSessionLogs() {
+    this._closeSessionLogs();
     fs.mkdirSync(LOG_DIR, { recursive: true });
     const d = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
     this.logSessionPath = path.join(LOG_DIR, `session_${stamp}.log`);
     fs.writeFileSync(this.logLatestPath, "", "utf8");
+    this.logSessionStream = fs.createWriteStream(this.logSessionPath, { flags: "a", encoding: "utf8" });
+    this.logLatestStream = fs.createWriteStream(this.logLatestPath, { flags: "a", encoding: "utf8" });
   }
 
   _writeSessionLog(line) {
-    if (!this.logSessionPath) return;
+    if (!this.logSessionStream) return;
     const entry = `[${nowFullTs()}] ${line}\n`;
     try {
-      fs.appendFileSync(this.logSessionPath, entry, "utf8");
-      fs.appendFileSync(this.logLatestPath, entry, "utf8");
+      this.logSessionStream.write(entry);
+      if (this.logLatestStream) this.logLatestStream.write(entry);
     } catch {
       // ignore
     }
   }
 
   _appendRaw(line) {
+    if (!this.state.debugStreamEnabled) return;
     this.state.rawLines.push({ ts: nowTimeStr(), line });
     if (this.state.rawLines.length > 120) {
       this.state.rawLines = this.state.rawLines.slice(-120);
@@ -316,7 +341,7 @@ class RadarHub {
     this.state.updatedAt = Date.now() / 1000;
     this._writeSessionLog(line);
 
-    if (!line.startsWith("W,")) {
+    if (!line.startsWith("W,") && this.state.debugStreamEnabled) {
       this._appendRaw(line);
       this.broadcast("raw", { ts: nowTs, line });
     }
@@ -377,7 +402,16 @@ class RadarHub {
           const b2 = Number.parseInt(parts[12], 10);
           if (![b0, b1, b2].some(Number.isNaN)) this.state.base = [b0, b1, b2];
         }
-        this.broadcast("state", this.snapshot());
+        this.broadcastPatch({
+          mode: this.state.mode,
+          motorDeg: this.state.motorDeg,
+          mics: this.state.mics,
+          thresh: this.state.thresh,
+          events: this.state.events,
+          drops: this.state.drops,
+          micOk: this.state.micOk,
+          base: this.state.base,
+        });
       }
     } else if (line.startsWith("BASE,") && parts.length >= 4) {
       const b0 = Number.parseInt(parts[1], 10);
@@ -390,7 +424,7 @@ class RadarHub {
           if (!Number.isNaN(sk)) this.state.skewUs = sk;
         }
         this._appendHistory({ ts: nowTs, kind: "BASE", detail: line });
-        this.broadcast("state", this.snapshot());
+        this.broadcastPatch({ base: this.state.base, skewUs: this.state.skewUs, history: this.state.history });
       }
     } else if (line.startsWith("KEY,") && parts.length >= 2) {
       const val = parts[1];
@@ -398,11 +432,11 @@ class RadarHub {
       else if (val === "RESUMED") this.state.mode = "LISTEN";
       else this.state.lastKey = val;
       this._appendHistory({ ts: nowTs, kind: "KEY", key: val, detail: `KEY ${val}` });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ mode: this.state.mode, lastKey: this.state.lastKey, history: this.state.history });
     } else if (line.startsWith("WAVE_DUMP,")) {
       this.state.waveDump = line === "WAVE_DUMP,ON";
       this._appendHistory({ ts: nowTs, kind: "KEY", detail: line });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ waveDump: this.state.waveDump, history: this.state.history });
     } else if (line.startsWith("MOTOR,")) {
       this.state.motorEn = line === "MOTOR,ON";
       this._appendHistory({
@@ -411,16 +445,45 @@ class RadarHub {
         angle: this.state.motorDeg,
         detail: this.state.motorEn ? "Stepper enabled (PA4..PA7)" : "Stepper disabled (radar-only)",
       });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ motorEn: this.state.motorEn, history: this.state.history });
+    } else if (line.startsWith("LASER_MODE,")) {
+      const m = String(parts[1] || "AUTO").trim();
+      this.state.laserMode = m;
+      this.state.laserOn = m === "ON" || m === "BLINK";
+      this._appendHistory({
+        ts: nowTs,
+        kind: "MOTOR",
+        angle: this.state.motorDeg,
+        detail: `Laser mode: ${m}`,
+      });
+      this.broadcastPatch({ laserMode: m, laserOn: this.state.laserOn, history: this.state.history });
+    } else if (line.startsWith("GAIN_Q8,") && parts.length >= 4) {
+      const g0 = Number.parseInt(parts[1], 10);
+      const g1 = Number.parseInt(parts[2], 10);
+      const g2 = Number.parseInt(parts[3], 10);
+      if (![g0, g1, g2].some(Number.isNaN)) {
+        this.state.gainQ8 = [g0, g1, g2];
+        this._appendHistory({
+          ts: nowTs,
+          kind: "BASE",
+          detail: `Mic gains: ${(g0 / 256).toFixed(2)}x / ${(g1 / 256).toFixed(2)}x / ${(g2 / 256).toFixed(2)}x`,
+        });
+        this.broadcastPatch({ gainQ8: this.state.gainQ8, history: this.state.history });
+      }
     } else if (line.startsWith("LASER,")) {
       this.state.laserOn = line === "LASER,ON";
+      if (this.state.laserOn && this.state.laserMode !== "BLINK") {
+        this.state.laserMode = "ON";
+      } else if (!this.state.laserOn && this.state.laserMode === "ON") {
+        this.state.laserMode = "OFF";
+      }
       this._appendHistory({
         ts: nowTs,
         kind: "MOTOR",
         angle: this.state.motorDeg,
         detail: this.state.laserOn ? "Laser PB9 ON (manual)" : "Laser PB9 OFF",
       });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ laserOn: this.state.laserOn, laserMode: this.state.laserMode, history: this.state.history });
     } else if (line.startsWith("MOTOR_DIR,")) {
       this.state.motorDirInv = line === "MOTOR_DIR,INV";
       this._appendHistory({
@@ -429,7 +492,7 @@ class RadarHub {
         angle: this.state.motorDeg,
         detail: this.state.motorDirInv ? "Motor direction: REVERSED" : "Motor direction: NORMAL",
       });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ motorDirInv: this.state.motorDirInv, history: this.state.history });
     } else if (line.startsWith("MTR_ZERO,")) {
       this.state.motorDeg = 0;
       this.state.targetDeg = 0;
@@ -439,7 +502,7 @@ class RadarHub {
         angle: 0,
         detail: "Calibrated current position as 0° (Mic 1)",
       });
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ motorDeg: 0, targetDeg: 0, history: this.state.history });
     } else if (line.startsWith("MTR_POS,") && parts.length >= 2) {
       const mtr = Number.parseInt(parts[1], 10);
       if (!Number.isNaN(mtr)) {
@@ -451,7 +514,7 @@ class RadarHub {
           angle: mtr,
           detail: this.state.motorEn ? `Manual aim to ${mtr}°` : `Virtual aim ${mtr}° (motor OFF)`,
         });
-        this.broadcast("state", this.snapshot());
+        this.broadcastPatch({ motorDeg: mtr, targetDeg: mtr, history: this.state.history });
       }
     } else if (line.startsWith("CHG,") && parts.length >= 4) {
       const tgt = Number.parseInt(parts[1], 10);
@@ -472,7 +535,7 @@ class RadarHub {
             detail: `Slewed ${chg >= 0 ? "+" : ""}${chg}° to ${tgt}°`,
           });
         }
-        this.broadcast("state", this.snapshot());
+        this.broadcastPatch({ targetDeg: tgt, lastChgDeg: chg, motorDeg: mtr, history: this.state.history });
       }
     } else if (line.startsWith("AI,") && parts.length >= 6) {
       const angle = Number.parseInt(parts[1], 10);
@@ -521,13 +584,13 @@ class RadarHub {
         this.state.alert = aiAlert;
         this.broadcast("alert", aiAlert);
       }
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ lastAi: this.state.lastAi, alert: this.state.alert, history: this.state.history });
     } else if (line.startsWith("DROP,")) {
       this.state.drops += 1;
       const rec = { ts: nowTs, kind: "DROP", detail: line.slice(5) };
       this._appendHistory(rec);
       this.broadcast("drop", rec);
-      this.broadcast("state", this.snapshot());
+      this.broadcastPatch({ drops: this.state.drops, history: this.state.history });
     } else if (parts.length === 5 && /^-?\d+$/.test(parts[0])) {
       const angle = Number.parseInt(parts[0], 10);
       const dt12 = Number.parseInt(parts[1], 10);
@@ -560,7 +623,18 @@ class RadarHub {
         };
         this._appendHistory(rec);
         this.broadcast("hit", rec);
-        this.broadcast("state", this.snapshot());
+        this.broadcastPatch({
+          mode: this.state.mode,
+          events: this.state.events,
+          targetDeg: angle,
+          motorDeg: angle,
+          dt12,
+          dt13,
+          asmCyc,
+          cCyc,
+          alert: this.state.alert,
+          history: this.state.history,
+        });
       }
     }
   }
@@ -619,6 +693,7 @@ class RadarHub {
       try { fs.closeSync(this.serialFd); } catch { /* ignore */ }
       this.serialFd = null;
     }
+    this._closeSessionLogs();
     this.state.connected = false;
     this.state.port = "";
     this.state.mode = "DISCONNECTED";
@@ -628,14 +703,17 @@ class RadarHub {
   sendCommand(cmd) {
     const clean = (cmd || "").trim();
     if (!clean) return { ok: false, error: "Empty command" };
+    const wire = (clean.startsWith("J") || clean.startsWith("C")) ? `${clean}\n` : clean;
 
     if (this.serialFd === null) {
       return { ok: false, error: "Serial port is not connected" };
     }
     try {
-      fs.writeSync(this.serialFd, clean, null, "ascii");
-      this._appendRaw(`[TX] ${clean}`);
-      this.broadcast("raw", { ts: nowTimeStr(), line: `[TX] ${clean}` });
+      fs.writeSync(this.serialFd, wire, null, "ascii");
+      if (this.state.debugStreamEnabled) {
+        this._appendRaw(`[TX] ${clean}`);
+        this.broadcast("raw", { ts: nowTimeStr(), line: `[TX] ${clean}` });
+      }
       return { ok: true, target: "serial", cmd: clean };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -772,8 +850,13 @@ const server = http.createServer(async (req, res) => {
         start: Number(z.start) || 0,
         end: Number(z.end) || 0,
       }));
-      HUB.broadcast("state", HUB.snapshot());
+      HUB.broadcastPatch({ zones: HUB.state.zones });
       return sendJson(res, { ok: true, state: HUB.snapshot() });
+    }
+    if (urlPath === "/api/debug-stream") {
+      HUB.state.debugStreamEnabled = Boolean(payload.enabled);
+      HUB.broadcastPatch({ debugStreamEnabled: HUB.state.debugStreamEnabled });
+      return sendJson(res, { ok: true, debugStreamEnabled: HUB.state.debugStreamEnabled });
     }
   }
 

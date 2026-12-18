@@ -1,4 +1,5 @@
 let lastHistKey = "";
+let lastMiniKey = "";
 let lastRawKey = "";
 
 function escapeHtml(s) {
@@ -30,10 +31,44 @@ export function initTelemetryConsole({ onClear, onCopy, onSendTx }) {
 
 export function resetConsoleDiffKeys() {
   lastHistKey = "";
+  lastMiniKey = "";
   lastRawKey = "";
 }
 
+export function renderDashboardMiniLog(d) {
+  const dash = document.getElementById("radarView");
+  const container = document.getElementById("dashMiniLog");
+  if (!dash || !dash.classList.contains("active") || !container) return;
+
+  const hist = d.history || [];
+  const lastH = hist.length ? hist[hist.length - 1] : null;
+  const mKey = `${hist.length}|${lastH ? `${lastH.ts}:${lastH.kind}:${lastH.angle ?? ""}:${lastH.aiLabel ?? lastH.detail ?? ""}` : ""}`;
+  if (mKey === lastMiniKey) return;
+  lastMiniKey = mKey;
+
+  if (!hist.length) {
+    container.innerHTML = '<div class="mini-log-row"><span style="opacity:0.65;">Waiting for acoustic or motor events...</span></div>';
+    return;
+  }
+
+  container.innerHTML = hist.slice(-7).reverse().map((h) => {
+    const kindCls = h.kind === "HIT" ? "hit" : h.kind === "DROP" ? "drop" : "motor";
+    const angleTxt = h.angle !== undefined ? `${h.angle}°` : "--";
+    const label = h.aiLabel || h.aiPattern || h.aiCls;
+    const summary = h.kind === "HIT" && label
+      ? `${label}${h.zone ? ` · ${h.zone}` : ""}`
+      : (h.detail || h.kind);
+    return `<div class="mini-log-row ${kindCls}">
+      <span><strong>${escapeHtml(h.kind)}</strong> · ${escapeHtml(angleTxt)} · ${escapeHtml(summary)}</span>
+      <span style="opacity:0.7;">${escapeHtml(h.ts || "")}</span>
+    </div>`;
+  }).join("");
+}
+
 export function renderTelemetryConsole(d) {
+  const logsView = document.getElementById("logsView");
+  if (!logsView || !logsView.classList.contains("active")) return;
+
   const hist = d.history || [];
   const lastH = hist.length ? hist[hist.length - 1] : null;
   const hKey = `${hist.length}|${lastH ? `${lastH.ts}:${lastH.kind}:${lastH.angle ?? ""}:${lastH.chg ?? ""}:${lastH.aiLabel ?? lastH.aiCls ?? ""}` : ""}`;
@@ -69,6 +104,8 @@ export function renderTelemetryConsole(d) {
       }
     }
   }
+
+  if (d.debugStreamEnabled === false) return;
 
   const lines = d.rawLines || [];
   const lastR = lines.length ? lines[lines.length - 1] : null;
