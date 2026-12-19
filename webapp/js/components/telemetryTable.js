@@ -6,13 +6,15 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function initTelemetryConsole({ onClear, onCopy, onSendTx }) {
+export function initTelemetryConsole({ onClear, onCopy, onSendTx, onTabSwitch }) {
   document.querySelectorAll(".sub-tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".sub-tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(btn.dataset.tab)?.classList.add("active");
+      lastRawKey = "";
+      onTabSwitch?.(btn.dataset.tab);
     });
   });
 

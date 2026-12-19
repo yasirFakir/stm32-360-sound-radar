@@ -426,6 +426,9 @@ initTelemetryConsole({
     showToast(`Copied ${lines.length} log lines`);
   },
   onSendTx: sendCmd,
+  onTabSwitch: () => {
+    if (appState.data) renderNow(appState.data);
+  },
 });
 
 refreshPorts();

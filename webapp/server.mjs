@@ -58,16 +58,36 @@ function listLanIps() {
 
 function listSerialPorts() {
   if (IS_WIN) {
+    const ports = new Set();
     try {
-      const out = execFileSync(
-        "powershell.exe",
-        ["-NoProfile", "-Command", "[System.IO.Ports.SerialPort]::getportnames() -join \"`n\""],
-        { encoding: "utf8", timeout: 3000 }
+      const regOut = execFileSync(
+        "reg.exe",
+        ["query", "HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM"],
+        { encoding: "utf8", timeout: 2000 }
       );
-      return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).sort();
+      for (const line of regOut.split(/\r?\n/)) {
+        const m = line.match(/\s+(COM\d+)\s*$/i);
+        if (m) ports.add(m[1].toUpperCase());
+      }
     } catch {
-      return [];
+      // fallback to PowerShell
     }
+    if (ports.size === 0) {
+      try {
+        const out = execFileSync(
+          "powershell.exe",
+          ["-NoProfile", "-Command", "[System.IO.Ports.SerialPort]::getportnames() -join \"`n\""],
+          { encoding: "utf8", timeout: 5000 }
+        );
+        for (const s of out.split(/\r?\n/)) {
+          const t = s.trim();
+          if (t) ports.add(t);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return [...ports].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }
   const found = [];
   const devDir = "/dev";
@@ -383,6 +403,9 @@ class RadarHub {
     if (!line.startsWith("W,") && this.state.debugStreamEnabled) {
       this._appendRaw(line);
       this.broadcast("raw", { ts: nowTs, line });
+      if (!line.startsWith("STAT,")) {
+        console.log(`[${nowTs}] ${line}`);
+      }
     }
 
     const parts = line.split(",");
@@ -684,17 +707,33 @@ class RadarHub {
     this._openSessionLogs();
 
     if (IS_WIN) {
-      const psScript = [
-        `$p = New-Object System.IO.Ports.SerialPort '${port.replace(/'/g, "''")}', ${baud}, 'None', 8, 'One'`,
-        "$p.DtrEnable = $false; $p.RtsEnable = $false; $p.ReadTimeout = 100; $p.Open()",
-        "[Console]::Out.WriteLine('__WIN_SERIAL_OPEN__')",
-        "$inReader = [Console]::In",
-        "while ($p.IsOpen) {",
-        "  try { while ($p.BytesToRead -gt 0) { [Console]::Out.Write($p.ReadExisting()) }; [Console]::Out.Flush() } catch {}",
-        "  Start-Sleep -Milliseconds 10",
+      const safePort = port.replace(/['"`]/g, "");
+      const csCode = [
+        "using System; using System.IO.Ports; using System.Threading;",
+        "public class WinSerialBridge {",
+        "  public static void Run(string portName, int baud) {",
+        "    using (var p = new SerialPort(portName, baud, Parity.None, 8, StopBits.One)) {",
+        "      p.DtrEnable = true; p.RtsEnable = true; p.ReadTimeout = 200; p.Open();",
+        "      Console.WriteLine(\"__WIN_SERIAL_OPEN__\"); Console.Out.Flush();",
+        "      var tx = new Thread(() => {",
+        "        try {",
+        "          var stdin = Console.OpenStandardInput(); byte[] buf = new byte[256]; int n;",
+        "          while ((n = stdin.Read(buf, 0, buf.Length)) > 0) { if (p.IsOpen) p.Write(buf, 0, n); }",
+        "        } catch {}",
+        "      });",
+        "      tx.IsBackground = true; tx.Start();",
+        "      byte[] rbuf = new byte[1024]; var stdout = Console.OpenStandardOutput();",
+        "      while (p.IsOpen) {",
+        "        try { int r = p.BaseStream.Read(rbuf, 0, rbuf.Length); if (r > 0) { stdout.Write(rbuf, 0, r); stdout.Flush(); } }",
+        "        catch (TimeoutException) {} catch { break; }",
+        "      }",
+        "    }",
+        "  }",
         "}",
-      ].join("; ");
-      const proc = spawn("powershell.exe", ["-NoProfile", "-Command", psScript], { stdio: ["pipe", "pipe", "pipe"] });
+      ].join("\n");
+      const psCmd = `Add-Type -TypeDefinition @'\n${csCode}\n'@\n[WinSerialBridge]::Run('${safePort}', ${baud})`;
+      const encoded = Buffer.from(psCmd, "utf16le").toString("base64");
+      const proc = spawn("powershell.exe", ["-NoProfile", "-EncodedCommand", encoded], { stdio: ["pipe", "pipe", "pipe"] });
       this.winSerialProc = proc;
       proc.stdout.setEncoding("utf8");
       proc.stdout.on("data", (chunk) => {
@@ -706,9 +745,20 @@ class RadarHub {
           if (line && line !== "__WIN_SERIAL_OPEN__") this.processLine(line);
         }
       });
-      proc.on("exit", () => {
+      proc.stderr.setEncoding("utf8");
+      proc.stderr.on("data", (errChunk) => {
+        const msg = errChunk.trim();
+        if (!msg) return;
+        console.error(`[SERIAL ERR] ${msg}`);
+        this._appendRaw(`[HOST] Serial error: ${msg}`);
+        this.broadcast("raw", { ts: nowTimeStr(), line: `[HOST] Serial error: ${msg}` });
+      });
+      proc.on("exit", (code) => {
         if (this.winSerialProc === proc) {
-          this._appendRaw("[HOST] Windows serial bridge closed");
+          const msg = `[HOST] Windows serial bridge closed (code ${code ?? "?"})`;
+          console.log(msg);
+          this._appendRaw(msg);
+          this.broadcast("raw", { ts: nowTimeStr(), line: msg });
           this.disconnectSerial();
         }
       });
@@ -747,7 +797,9 @@ class RadarHub {
     this.state.mode = "PAUSED";
     this.state.waveDump = false;
     this.state.motorEn = false;
-    this._appendRaw(`[HOST] Connected to ${port} @ ${baud} baud`);
+    const hostMsg = `[HOST] Connected to ${port} @ ${baud} baud`;
+    console.log(hostMsg);
+    this._appendRaw(hostMsg);
 
     const snap = this.snapshot();
     this.broadcast("state", snap);
@@ -805,7 +857,7 @@ class RadarHub {
     this.state.drops = 0;
     this.state.alert = null;
     this.recentValidHits = [];
-    if (this.serialFd !== null) this._openSessionLogs();
+    if (this.serialFd !== null || this.winSerialProc !== null) this._openSessionLogs();
     const snap = this.snapshot();
     this.broadcast("state", snap);
     return snap;
