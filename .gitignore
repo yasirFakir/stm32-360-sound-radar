@@ -25,3 +25,28 @@ logs/
 *.bak
 *~
 .DS_Store
+
+# LaTeX build artifacts
+*.aux
+*.toc
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg
+*.nav
+*.snm
+
+# Archived firmware snapshots (stored in GitHub Releases)
+firmware/snapshots/*.hex
+
+# Unused STM32CubeMX CMSIS vendor directories (not referenced by Makefile)
+Drivers/CMSIS/Lib/
+Drivers/CMSIS/DSP/
+Drivers/CMSIS/Core/
+Drivers/CMSIS/NN/
+Drivers/CMSIS/Core_A/
+Drivers/CMSIS/RTOS/
+Drivers/CMSIS/RTOS2/
+Drivers/CMSIS/docs/
